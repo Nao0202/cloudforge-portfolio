@@ -2,6 +2,7 @@
 from datetime import datetime, timedelta, timezone
 from html.parser import HTMLParser
 from http.client import HTTPConnection
+import json
 from pathlib import Path
 import queue
 import re
@@ -72,13 +73,32 @@ class DashboardTests(unittest.TestCase):
                         self.assertEqual(response.status, 200)
                         self.assertEqual(response.getheader("Cache-Control"), "no-store")
                         table = TableStates()
-                        table.feed(response.read().decode("utf-8"))
+                        page = response.read().decode("utf-8")
+                        self.assertIn('data-heartbeat="fresh"', page)
+                        table.feed(page)
                         self.assertEqual(table.states, ["OK", "DEGRADED", "OK"])
-                    connection.request("GET", "/", headers={"Host": "example.invalid"})
+                    original = history.read_bytes()
+                    connection.request("GET", "/status.json")
+                    with connection.getresponse() as response:
+                        self.assertEqual(response.status, 200)
+                        self.assertEqual(response.getheader("Content-Type"), "application/json; charset=utf-8")
+                        self.assertEqual(response.getheader("Cache-Control"), "no-store")
+                        http_status = json.load(response)
+                    cli = subprocess.run(
+                        [sys.executable, "-m", "apps.api.synthetic_monitor", "status", str(history)],
+                        check=True, capture_output=True, text=True, timeout=5,
+                    )
+                    cli_status = json.loads(cli.stdout)
+                    del http_status["evaluated_at"], cli_status["evaluated_at"]
+                    self.assertEqual(http_status, cli_status)
+                    self.assertEqual(http_status["targets"][0]["state"], "OK")
+                    self.assertEqual(http_status["collector"]["state"], "fresh")
+                    self.assertEqual(history.read_bytes(), original)
+                    connection.request("GET", "/status.json", headers={"Host": "example.invalid"})
                     with connection.getresponse() as response:
                         self.assertEqual(response.status, 404)
                         response.read()
-                    connection.request("POST", "/")
+                    connection.request("POST", "/status.json")
                     with connection.getresponse() as response:
                         self.assertEqual(response.status, 501)
                 finally:

@@ -1,0 +1,37 @@
+"""Test the isolated backup/restore rehearsal and failure guards."""
+from contextlib import closing
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+
+from apps.api.observation_history import create_history, read_monitor_snapshot
+from scripts.check_history_restore import copy_history, verify_restored
+
+
+class ObservationRestoreTests(unittest.TestCase):
+    def test_restore_check_entry_point(self):
+        result = subprocess.run(
+            [sys.executable, "-B", "-m", "scripts.check_history_restore"],
+            capture_output=True, text=True, timeout=15,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("independent restored SQLite history", result.stdout)
+
+    def test_refuses_existing_destination_and_detects_modified_snapshot(self):
+        with TemporaryDirectory() as directory:
+            source = Path(directory) / "source.sqlite3"
+            dest = Path(directory) / "dest.sqlite3"
+            create_history(source)
+            expected = read_monitor_snapshot(source)
+            copy_history(source, dest)
+            original = dest.read_bytes()
+            with self.assertRaises(FileExistsError):
+                copy_history(source, dest)
+            self.assertEqual(dest.read_bytes(), original)
+            with closing(sqlite3.connect(dest)) as db, db:
+                db.execute("INSERT INTO targets VALUES ('reference')")
+            with self.assertRaisesRegex(RuntimeError, "snapshot differs"):
+                verify_restored(dest, expected)

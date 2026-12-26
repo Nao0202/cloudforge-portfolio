@@ -10,9 +10,11 @@ import socket
 from threading import Lock, Thread
 import time
 
+from apps.api.ai_budget import Budget, DEFAULT_BUDGET, MODEL_POLICY, max_cost, usage_cost
+
 LOOPBACK = "127.0.0.1"
 ROUTES = {"fast": "fixture-fast", "quality": "fixture-quality"}
-USAGE = {"fixture-fast": (8, 4), "fixture-quality": (8, 10)}
+USAGE = {deployment: MODEL_POLICY[model][:2] for model, deployment in ROUTES.items()}
 SCENARIOS = {
     "success": (200,), "rate-limit": (429,), "unavailable": (503,),
     "recover": (503, 200), "timeout": ("timeout",), "invalid": ("invalid",),
@@ -166,8 +168,7 @@ def invoke_fixture(port, model):
             value["deployment"] != ROUTES[model]):
         return 502, "invalid_response", None
     usage = value["usage"]
-    if (type(usage) is not dict or set(usage) != {"input_tokens", "output_tokens"} or
-            any(type(n) is not int or not 0 <= n <= 100 for n in usage.values())):
+    if usage_cost(model, usage) is None:
         return 502, "invalid_response", None
     return 200, "ok", usage
 
@@ -187,15 +188,26 @@ def route(port, model):
     }
 
 
-def gateway_handler(port, token):
+def gateway_handler(port, token, budget):
     class Gateway(LocalHandler):
-        def do_POST(self):
-            if self.path != "/v1/generate" or not self.local_host():
-                return self.reply(404, {"error": "not_found"})
+        def authorized(self, path):
+            if self.path != path or not self.local_host():
+                self.reply(404, {"error": "not_found"})
+                return False
             auth = self.headers.get_all("Authorization")
             if (not auth or len(auth) != 1 or not auth[0].isascii() or
                     not hmac.compare_digest(auth[0], "Bearer " + token)):
-                return self.reply(401, {"error": "unauthorized"})
+                self.reply(401, {"error": "unauthorized"})
+                return False
+            return True
+
+        def do_GET(self):
+            if self.authorized("/v1/usage"):
+                return self.reply(200, budget.snapshot())
+
+        def do_POST(self):
+            if not self.authorized("/v1/generate"):
+                return
             try:
                 data = self.read_json()
                 if (set(data) != {"model", "input"} or type(data["model"]) is not str or
@@ -203,18 +215,27 @@ def gateway_handler(port, token):
                     raise InvalidInput("unsupported request")
             except (InvalidInput, OSError):
                 return self.reply(400, {"error": "invalid_request"})
-            status, result = route(port, data["model"])
-            return self.reply(status, result)
+            model = data["model"]
+            ticket = budget.reserve(model)
+            if ticket is None:
+                return self.reply(429, {"model": model, "status": "budget_exceeded",
+                                       "attempts": 0, "duration_ms": 0, "usage": None,
+                                       "synthetic": True, "charge_state": "not_sent",
+                                       "simulated_cost_credits": 0})
+            status, result = route(port, model)
+            accounting = budget.finish(ticket, status, result)
+            return self.reply(status, {**result, **accounting})
 
     return Gateway
 
 
 @contextmanager
-def gateway_demo(scenario):
+def gateway_demo(scenario, budget_limit=DEFAULT_BUDGET):
+    budget = Budget(budget_limit)
     fixture = Fixture(scenario)
     token = secrets.token_hex(32)
     with running(fixture.handler()) as upstream:
-        with running(gateway_handler(upstream.server_port, token)) as gateway:
+        with running(gateway_handler(upstream.server_port, token, budget)) as gateway:
             yield gateway.server_port, token, fixture
 
 
@@ -227,17 +248,56 @@ def request(port, token, model):
         return response.status, decode(response.read(MAX_BODY + 1))
 
 
+def usage_snapshot(port, token):
+    with closing(HTTPConnection(LOOPBACK, port, timeout=3)) as client:
+        client.request("GET", "/v1/usage", headers={"Authorization": "Bearer " + token})
+        response = client.getresponse()
+        return response.status, decode(response.read(4097))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--scenario", choices=SCENARIOS, default="success")
     parser.add_argument("--model", choices=ROUTES, default="fast")
+    parser.add_argument("--budget", type=int, default=DEFAULT_BUDGET,
+                        help="session limit of fictional credits (not currency)")
+    parser.add_argument("--requests", type=int, choices=range(1, 11), default=1)
     args = parser.parse_args()
-    with gateway_demo(args.scenario) as (port, token, fixture):
-        status, result = request(port, token, args.model)
-        print(json.dumps({"http_status": status, **result}, indent=2))
+    try:
+        Budget(args.budget)
+    except ValueError as error:
+        parser.error(str(error))
     expected = {"success": 200, "recover": 200, "rate-limit": 429,
                 "unavailable": 503, "timeout": 504, "invalid": 502}
-    return int(status != expected[args.scenario])
+    remaining = args.budget
+    observations = []
+    with gateway_demo(args.scenario, budget_limit=args.budget) as (port, token, fixture):
+        for _ in range(args.requests):
+            status, result = request(port, token, args.model)
+            charge = max_cost(args.model)
+            wanted = expected[args.scenario] if remaining >= charge else 429
+            if wanted == 429 and remaining < charge:
+                if result["status"] != "budget_exceeded" or result["attempts"] != 0:
+                    return 1
+            elif args.scenario in ("rate-limit", "unavailable"):
+                if result["charge_state"] != "fixture_rejected":
+                    return 1
+            else:
+                expected_state = "confirmed" if wanted == 200 else "uncertain"
+                if result["charge_state"] != expected_state:
+                    return 1
+                remaining -= charge
+            if status != wanted:
+                return 1
+            observations.append({"http_status": status, **result})
+        snapshot_status, snapshot = usage_snapshot(port, token)
+        if snapshot_status != 200 or snapshot["available_credits"] != remaining:
+            return 1
+        if args.requests == 1:
+            print(json.dumps({**observations[0], "budget": snapshot}, indent=2))
+        else:
+            print(json.dumps({"requests": observations, "budget": snapshot}, indent=2))
+    return 0
 
 
 if __name__ == "__main__":

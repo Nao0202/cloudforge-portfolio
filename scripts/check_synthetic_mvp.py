@@ -75,9 +75,20 @@ def check():
         require(' data-event="probe_recovered"' not in page and "応答再確認なし" in page,
                 "dashboard displayed a recovery for an open incident")
         require(persistent.read_bytes() == original, "reading the open incident modified the database")
+        for fixture, expected in (
+            (database, ["probe_timeout", "probe_recovered"]),
+            (persistent, ["probe_timeout"]),
+        ):
+            receipts = monitor(fixture, "deliver-local")
+            require([r["kind"] for r in receipts["newly_recorded"]] == expected,
+                    "local receipt events differ from fixture history")
+            require(monitor(fixture, "deliver-local") == {
+                "newly_recorded": [], "total_receipts": len(expected),
+            }, "repeated local delivery recorded a duplicate")
     print("PASS: primary OK -> DEGRADED -> OK; reference OK x3")
     print("PASS: 6 reopened SQLite rows, one timeout and one recovery, read-only HTTP dashboard")
     print("PASS: persistent timeout stays open; local JSON shows only primary degraded")
+    print("PASS: local receipts persist across separate CLI runs without duplicates")
 
 
 if __name__ == "__main__":

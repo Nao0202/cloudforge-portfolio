@@ -12,13 +12,20 @@ from threading import Event, Thread
 from .observation import Outcome, Report
 from .observation_dashboard import open_dashboard, serve_dashboard, show_dashboard
 from .observation_history import (
-    PRIMARY_TARGET, REFERENCE_TARGET, create_history, incident_events, incident_windows, read_history, read_monitor_snapshot, record, record_heartbeat,
+    PRIMARY_TARGET, REFERENCE_TARGET, create_history, incident_events, incident_windows, read_history, read_full_snapshot, record, record_heartbeat,
 )
 from .observation_status import current_status
+from .process_fixture import run_process_fixture
+from .job_observation import run_job_fixture
+from .resource_observation import run_resource_fixture
+from .observation_receipts import deliver_local
 
 
 RECOVERY = "recovery"
 PERSISTENT_TIMEOUT = "persistent-timeout"
+HTTP_503_RECOVERY = "http-503-recovery"
+PERSISTENT_HTTP_503 = "persistent-http-503"
+SCENARIOS = (RECOVERY, PERSISTENT_TIMEOUT, HTTP_503_RECOVERY, PERSISTENT_HTTP_503)
 
 
 def validate_observation_options(cycles: int, interval: float) -> None:
@@ -33,6 +40,7 @@ def collect_observations(
     """Record bounded serial observations in an initialized history file."""
     release = Event()
     stall = Event()
+    unavailable = Event()
 
     class Fixture(BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -43,7 +51,10 @@ def collect_observations(
                 release.wait(timeout=2)
                 self.close_connection = True
                 return
-            self.send_response(200 if self.path in ("/health", "/reference") else 404)
+            if self.path == "/health" and unavailable.is_set():
+                self.send_response(503)
+            else:
+                self.send_response(200 if self.path in ("/health", "/reference") else 404)
             self.send_header("Content-Length", "0")
             self.end_headers()
 
@@ -55,14 +66,19 @@ def collect_observations(
             routes += ((REFERENCE_TARGET, "/reference"),)
         try:
             for index in range(3 * cycles):
-                is_stalled = (index > 0 if scenario == PERSISTENT_TIMEOUT else index % 3 == 1)
+                failing = (index > 0 if scenario in (PERSISTENT_TIMEOUT, PERSISTENT_HTTP_503)
+                           else index % 3 == 1)
                 if stop.wait(interval if index else 0):
                     break
                 record_heartbeat(path, datetime.now(timezone.utc))
-                if is_stalled:
+                if failing and scenario in (RECOVERY, PERSISTENT_TIMEOUT):
                     stall.set()
                 else:
                     stall.clear()
+                if failing and scenario in (HTTP_503_RECOVERY, PERSISTENT_HTTP_503):
+                    unavailable.set()
+                else:
+                    unavailable.clear()
                 for target, route in routes:
                     if stop.is_set():
                         break
@@ -70,9 +86,12 @@ def collect_observations(
                     try:
                         connection.request("GET", route)
                         with connection.getresponse() as response:
-                            if response.status != 200:
+                            if response.status == 200:
+                                outcome = Outcome.SUCCESS
+                            elif response.status == 503:
+                                outcome = Outcome.HTTP_503
+                            else:
                                 raise RuntimeError("unexpected fixture response")
-                        outcome = Outcome.SUCCESS
                     except TimeoutError:
                         outcome = Outcome.TIMEOUT
                     finally:
@@ -91,11 +110,17 @@ def configured_targets(compare: bool) -> tuple[str, ...]:
 
 def run_observations(
     path: Path, *, cycles: int = 1, interval: float = 0.0, compare: bool = False,
-    scenario: str = RECOVERY,
+    scenario: str = RECOVERY, process_fixture: bool = False, job_fixture: bool = False, resource_fixture: bool = False,
 ) -> None:
     validate_observation_options(cycles, interval)
-    create_history(path, targets=configured_targets(compare))
+    create_history(path, targets=configured_targets(compare), process_fixture=process_fixture, job_fixture=job_fixture, resource_fixture=resource_fixture)
     collect_observations(path, cycles, interval, Event(), compare=compare, scenario=scenario)
+    if process_fixture:
+        run_process_fixture(path)
+    if job_fixture:
+        run_job_fixture(path)
+    if resource_fixture:
+        run_resource_fixture(path)
 
 
 def watch_observations(
@@ -134,7 +159,7 @@ def watch_observations(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("run", "history", "demo", "serve", "watch", "events", "incidents", "status"))
+    parser.add_argument("command", choices=("run", "history", "demo", "serve", "watch", "events", "incidents", "status", "deliver-local", "process-history", "job-history", "resource-history"))
     parser.add_argument("database", type=Path, help="local SQLite history file")
     parser.add_argument("--port", type=int, default=8766, help="loopback dashboard port")
     parser.add_argument("--cycles", type=int, default=None,
@@ -142,9 +167,22 @@ def main() -> None:
     parser.add_argument("--interval", type=float, default=None,
                         help="seconds to wait between observations (0–10)")
     parser.add_argument('--compare', action='store_true', help='observe a second synthetic endpoint')
-    parser.add_argument("--scenario", choices=(RECOVERY, PERSISTENT_TIMEOUT),
+    parser.add_argument("--scenario", choices=SCENARIOS,
                         help="fixed local fixture behavior; defaults to recovery")
+    parser.add_argument("--agent-db", type=Path,
+                        help="separate synthetic Agent receipt database (status and serve only)")
+    parser.add_argument("--process-fixture", action="store_true", help="run fixed local child process trial (run/demo only)")
+    parser.add_argument("--job-fixture", action="store_true", help="record fixed synthetic task snapshots (run/demo only)")
+    parser.add_argument("--resource-fixture", action="store_true", help="record fixed synthetic resource data (run/demo only)")
     args = parser.parse_args()
+    if args.resource_fixture and args.command not in ("run", "demo"):
+        parser.error("--resource-fixture applies only to run and demo")
+    if args.job_fixture and args.command not in ("run", "demo"):
+        parser.error("--job-fixture applies only to run and demo")
+    if args.process_fixture and args.command not in ("run", "demo"):
+        parser.error("--process-fixture applies only to run and demo")
+    if args.agent_db is not None and args.command not in ("status", "serve"):
+        parser.error("--agent-db applies only to status and serve")
     monitoring = args.command in ("run", "demo", "watch")
     if not monitoring and (args.cycles is not None or args.interval is not None
                            or args.compare or args.scenario is not None):
@@ -159,13 +197,23 @@ def main() -> None:
             watch_observations(args.database, args.port, cycles, interval, compare=args.compare, scenario=scenario)
             return
         if monitoring:
-            run_observations(args.database, cycles=cycles, interval=interval, compare=args.compare, scenario=scenario)
-        if args.command == "status":
-            targets, rows, heartbeat = read_monitor_snapshot(args.database)
-            view = current_status(rows, targets=targets, heartbeat=heartbeat, now=datetime.now(timezone.utc))
+            run_observations(args.database, cycles=cycles, interval=interval, compare=args.compare, scenario=scenario,
+                             process_fixture=args.process_fixture, job_fixture=args.job_fixture, resource_fixture=args.resource_fixture)
+        if args.command == "deliver-local":
+            print(json.dumps(deliver_local(args.database), indent=2))
+        elif args.command == "status":
+            targets, rows, heartbeat, process_rows, job_rows, resource_rows, registry = read_full_snapshot(args.database)
+            view = current_status(rows, targets=targets, heartbeat=heartbeat, now=datetime.now(timezone.utc),
+                                  agent_path=args.agent_db, process_rows=process_rows, job_rows=job_rows, resource_rows=resource_rows, registry=registry)
             print(json.dumps(view, indent=2))
+        elif args.command == "resource-history":
+            print(json.dumps(read_full_snapshot(args.database)[5] or [], indent=2))
+        elif args.command == "job-history":
+            print(json.dumps(read_full_snapshot(args.database)[4] or [], indent=2))
+        elif args.command == "process-history":
+            print(json.dumps(read_full_snapshot(args.database)[3] or [], indent=2))
         elif args.command in ("demo", "serve"):
-            serve_dashboard(args.database, args.port)
+            serve_dashboard(args.database, args.port, agent_path=args.agent_db)
         else:
             rows = read_history(args.database)
             if args.command in ("events", "incidents"):

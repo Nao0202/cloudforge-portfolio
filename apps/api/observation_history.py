@@ -5,20 +5,34 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from .observation import Report, State, assess
+from .process_observation import create_process_table, read_process_rows
+from .job_observation import create_job_table, read_job_rows
+from .resource_observation import create_resource_table, read_resource_rows
+from .target_registry import create_registry, read_registry, validate_targets
 
 MAX_AGE = timedelta(seconds=30)
 PRIMARY_TARGET = "primary"
 REFERENCE_TARGET = "reference"
 
 
-def create_history(path: Path, *, targets: tuple[str, ...] = (PRIMARY_TARGET,)) -> None:
+def create_history(path: Path, *, targets: tuple[str, ...] = (PRIMARY_TARGET,),
+                   process_fixture: bool = False, job_fixture: bool = False, resource_fixture: bool = False) -> None:
+    validate_targets(targets)
     # An exclusive create prevents demo runs from modifying any existing DB.
     path.touch(mode=0o600, exist_ok=False)
     with closing(sqlite3.connect(path)) as db, db:
+        db.execute("PRAGMA foreign_keys = ON")
         db.execute("BEGIN")
+        if process_fixture:
+            create_process_table(db)
+        if job_fixture:
+            create_job_table(db)
+        if resource_fixture:
+            create_resource_table(db)
         db.execute("CREATE TABLE collector_heartbeat (id INTEGER PRIMARY KEY CHECK (id = 1), received_at TEXT NOT NULL)")
         db.execute("CREATE TABLE targets (id TEXT PRIMARY KEY NOT NULL)")
         db.executemany("INSERT INTO targets (id) VALUES (?)", [(target,) for target in targets])
+        create_registry(db, targets)
         db.execute(
             "CREATE TABLE observations (sequence INTEGER PRIMARY KEY, "
             "target TEXT NOT NULL REFERENCES targets(id), "
@@ -32,6 +46,11 @@ def record(path: Path, report: Report, *, target: str = PRIMARY_TARGET) -> None:
     uri = path.absolute().as_uri() + "?mode=rw"
     with closing(sqlite3.connect(uri, uri=True)) as db, db:
         db.execute("PRAGMA foreign_keys = ON")
+        db.execute("BEGIN IMMEDIATE")
+        registered = [row[0] for row in db.execute("SELECT id FROM targets ORDER BY id")]
+        registry = read_registry(db, registered)
+        if registry is not None:
+            reject_orphan_observations(db)
         db.execute(
             "INSERT INTO observations (target, outcome, state, reason, observed_at, received_at) "
             "VALUES (?, ?, ?, ?, ?, ?)",
@@ -53,31 +72,63 @@ def record_heartbeat(path: Path, received_at: datetime) -> None:
         )
 
 
+def reject_orphan_observations(db: sqlite3.Connection) -> None:
+    # SQLite foreign-key enforcement is per connection. Refuse histories that
+    # were edited by a different connection with enforcement disabled.
+    orphan = db.execute(
+        "SELECT 1 FROM observations o LEFT JOIN targets t ON o.target = t.id "
+        "WHERE t.id IS NULL LIMIT 1"
+    ).fetchone()
+    if orphan is not None:
+        raise ValueError("observation references an unregistered service")
+
+
+def read_monitor_snapshot_from(db: sqlite3.Connection) -> tuple[list[str], list[dict], datetime | None]:
+    """Read evidence in the caller's active transaction, with row_factory set to Row."""
+    columns = {row["name"] for row in db.execute("PRAGMA table_info(observations)")}
+    if "target" in columns:
+        targets = [row["id"] for row in db.execute("SELECT id FROM targets ORDER BY id")]
+        rows = db.execute(
+            "SELECT sequence, target, outcome, state, reason, observed_at, received_at "
+            "FROM observations ORDER BY sequence"
+        )
+    else:
+        targets = [PRIMARY_TARGET]
+        rows = db.execute(
+            "SELECT sequence, ? AS target, outcome, state, reason, observed_at, received_at "
+            "FROM observations ORDER BY sequence", (PRIMARY_TARGET,)
+        )
+    rows = [dict(row) for row in rows]
+    registry = read_registry(db, targets)
+    if registry is not None:
+        if "target" not in columns:
+            raise ValueError("registered history lacks service identity")
+        reject_orphan_observations(db)
+    has_heartbeat = db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'collector_heartbeat'"
+    ).fetchone()
+    pulse = db.execute("SELECT received_at FROM collector_heartbeat WHERE id = 1").fetchone() if has_heartbeat else None
+    return targets, rows, datetime.fromisoformat(pulse["received_at"]) if pulse else None
+
+
 def read_monitor_snapshot(path: Path) -> tuple[list[str], list[dict], datetime | None]:
     """Read service evidence and collector evidence in the same SQLite snapshot."""
     uri = path.absolute().as_uri() + "?mode=ro"
     with closing(sqlite3.connect(uri, uri=True)) as db:
         db.row_factory = sqlite3.Row
         db.execute("BEGIN")
-        columns = {row["name"] for row in db.execute("PRAGMA table_info(observations)")}
-        if "target" in columns:
-            targets = [row["id"] for row in db.execute("SELECT id FROM targets ORDER BY id")]
-            rows = db.execute(
-                "SELECT sequence, target, outcome, state, reason, observed_at, received_at "
-                "FROM observations ORDER BY sequence"
-            )
-        else:
-            targets = [PRIMARY_TARGET]
-            rows = db.execute(
-                "SELECT sequence, ? AS target, outcome, state, reason, observed_at, received_at "
-                "FROM observations ORDER BY sequence", (PRIMARY_TARGET,)
-            )
-        rows = [dict(row) for row in rows]
-        has_heartbeat = db.execute(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'collector_heartbeat'"
-        ).fetchone()
-        pulse = db.execute("SELECT received_at FROM collector_heartbeat WHERE id = 1").fetchone() if has_heartbeat else None
-        return targets, rows, datetime.fromisoformat(pulse["received_at"]) if pulse else None
+        return read_monitor_snapshot_from(db)
+
+
+def read_full_snapshot(path: Path) -> tuple:
+    """Read HTTP, collector and optional process, job and resource evidence in one read transaction."""
+    uri = path.absolute().as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True)) as db:
+        db.row_factory = sqlite3.Row
+        db.execute("BEGIN")
+        evidence = read_monitor_snapshot_from(db)
+        return (*evidence, read_process_rows(db), read_job_rows(db), read_resource_rows(db),
+                read_registry(db, evidence[0]))
 
 
 def read_snapshot(path: Path) -> tuple[list[str], list[dict]]:
@@ -96,7 +147,9 @@ def incident_events(rows: list[dict]) -> list[dict]:
     for row in rows:
         state = row["state"]
         if state not in (State.OK.value, State.DEGRADED.value):
-            continue  # Missing or invalid evidence cannot close a timeout.
+            continue  # Missing or invalid evidence cannot close a probe failure.
+        if state == State.DEGRADED.value and row["reason"] not in ("probe_timeout", "probe_http_503"):
+            raise ValueError("unsupported degraded probe reason")
         target = row.get("target", PRIMARY_TARGET)
         observed = datetime.fromisoformat(row["observed_at"])
         previous = last.get(target)
@@ -114,22 +167,24 @@ def incident_events(rows: list[dict]) -> list[dict]:
             events.append({
                 "event_id": row["sequence"],  # Stable within this one history file.
                 "target": target,
-                "kind": "probe_timeout" if state == State.DEGRADED.value else "probe_recovered",
+                "kind": row["reason"] if state == State.DEGRADED.value else "probe_recovered",
                 "observed_at": row["observed_at"],
             })
     return events
 
 
 def incident_windows(events: list[dict]) -> list[dict]:
-    """Pair each first timeout with the next confirmed response for that target."""
+    """Pair the first probe failure with the next confirmed HTTP 200 for that target."""
     windows = []
     pending = {}
     for event in events:
         target, observed = event["target"], event["observed_at"]
-        if event["kind"] == "probe_timeout":
+        if event["kind"] in ("probe_timeout", "probe_http_503"):
             pending[target] = {
                 "incident_id": event["event_id"], "target": target,
-                "timeout_observed_at": observed, "response_observed_at": None,
+                "opening_kind": event["kind"], "failure_observed_at": observed,
+                "timeout_observed_at": observed if event["kind"] == "probe_timeout" else None,
+                "response_observed_at": None,
                 "observation_gap_seconds": None,
             }
             windows.append(pending[target])
@@ -137,6 +192,6 @@ def incident_windows(events: list[dict]) -> list[dict]:
             window = pending.pop(target)
             window["response_observed_at"] = observed
             window["observation_gap_seconds"] = (
-                datetime.fromisoformat(observed) - datetime.fromisoformat(window["timeout_observed_at"])
+                datetime.fromisoformat(observed) - datetime.fromisoformat(window["failure_observed_at"])
             ).total_seconds()
     return windows

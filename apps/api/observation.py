@@ -10,6 +10,7 @@ from enum import Enum
 class Outcome(str, Enum):
     SUCCESS = "success"
     TIMEOUT = "timeout"
+    HTTP_503 = "http_503"
 
 
 class State(str, Enum):
@@ -59,6 +60,8 @@ def assess(report: Report | None, *, now: datetime, max_age: timedelta) -> Asses
         return Assessment(State.OK, "probe_succeeded")
     if report.outcome is Outcome.TIMEOUT:
         return Assessment(State.DEGRADED, "probe_timeout")
+    if report.outcome is Outcome.HTTP_503:
+        return Assessment(State.DEGRADED, "probe_http_503")
     return Assessment(State.UNKNOWN, "unsupported_outcome")
 
 
@@ -79,6 +82,6 @@ def select_current_report(
     if new_time > old_time:
         return incoming
     if new_time == old_time and current.outcome is Outcome.SUCCESS:
-        if incoming.outcome is Outcome.TIMEOUT:
+        if incoming.outcome in (Outcome.TIMEOUT, Outcome.HTTP_503):
             return incoming  # A simultaneous success is not proof of recovery.
     return current

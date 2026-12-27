@@ -11,6 +11,7 @@ from threading import Lock, Thread
 import time
 
 from apps.api.ai_budget import Budget, DEFAULT_BUDGET, MODEL_POLICY, max_cost, usage_cost
+from apps.api.ai_budget_store import BudgetStorageError
 
 LOOPBACK = "127.0.0.1"
 ROUTES = {"fast": "fixture-fast", "quality": "fixture-quality"}
@@ -203,7 +204,11 @@ def gateway_handler(port, token, budget):
 
         def do_GET(self):
             if self.authorized("/v1/usage"):
-                return self.reply(200, budget.snapshot())
+                try:
+                    snapshot = budget.snapshot()
+                except BudgetStorageError:
+                    return self.reply(503, {"error": "budget_storage_unavailable"})
+                return self.reply(200, snapshot)
 
         def do_POST(self):
             if not self.authorized("/v1/generate"):
@@ -216,22 +221,31 @@ def gateway_handler(port, token, budget):
             except (InvalidInput, OSError):
                 return self.reply(400, {"error": "invalid_request"})
             model = data["model"]
-            ticket = budget.reserve(model)
+            try:
+                ticket = budget.reserve(model)
+            except BudgetStorageError:
+                return self.reply(503, {"error": "budget_storage_unavailable", "attempts": 0})
             if ticket is None:
                 return self.reply(429, {"model": model, "status": "budget_exceeded",
                                        "attempts": 0, "duration_ms": 0, "usage": None,
                                        "synthetic": True, "charge_state": "not_sent",
                                        "simulated_cost_credits": 0})
             status, result = route(port, model)
-            accounting = budget.finish(ticket, status, result)
+            try:
+                accounting = budget.finish(ticket, status, result)
+            except BudgetStorageError:
+                # Do not retry or claim no charge after a dispatched request.
+                return self.reply(503, {"error": "budget_settlement_unavailable",
+                                       "charge_state": "uncertain", "attempts": result["attempts"]})
             return self.reply(status, {**result, **accounting})
 
     return Gateway
 
 
 @contextmanager
-def gateway_demo(scenario, budget_limit=DEFAULT_BUDGET):
-    budget = Budget(budget_limit)
+def gateway_demo(scenario, budget_limit=DEFAULT_BUDGET, *, budget=None):
+    if budget is None:
+        budget = Budget(budget_limit)
     fixture = Fixture(scenario)
     token = secrets.token_hex(32)
     with running(fixture.handler()) as upstream:

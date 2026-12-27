@@ -12,6 +12,7 @@ import time
 
 from apps.api.ai_budget import Budget, DEFAULT_BUDGET, MODEL_POLICY, max_cost, usage_cost
 from apps.api.ai_budget_store import BudgetStorageError
+from apps.api.ai_metrics import GatewayMetrics, OUTCOMES
 
 LOOPBACK = "127.0.0.1"
 ROUTES = {"fast": "fixture-fast", "quality": "fixture-quality"}
@@ -190,6 +191,8 @@ def route(port, model):
 
 
 def gateway_handler(port, token, budget):
+    metrics = GatewayMetrics()
+
     class Gateway(LocalHandler):
         def authorized(self, path):
             if self.path != path or not self.local_host():
@@ -203,6 +206,10 @@ def gateway_handler(port, token, budget):
             return True
 
         def do_GET(self):
+            if self.path == "/v1/metrics":
+                if self.authorized("/v1/metrics"):
+                    return self.reply(200, metrics.snapshot())
+                return
             if self.authorized("/v1/usage"):
                 try:
                     snapshot = budget.snapshot()
@@ -221,23 +228,41 @@ def gateway_handler(port, token, budget):
             except (InvalidInput, OSError):
                 return self.reply(400, {"error": "invalid_request"})
             model = data["model"]
+            started = metrics.begin(model)
+            outcome, attempts = "gateway_error", None
+            try:
+                status, result = self.generate(model)
+                outcome = result.get("status", result.get("error"))
+                if outcome not in OUTCOMES:
+                    raise RuntimeError("unexpected response decision")
+                attempts = result["attempts"]
+            except Exception:
+                # A dispatch may already have occurred. Do not repeat it, release
+                # a reservation, or log payloads/exception details.
+                outcome, attempts = "gateway_error", None
+                status, result = 500, {"error": outcome, "charge_state": "uncertain"}
+            finally:
+                metrics.end(model, started, outcome, attempts)
+            return self.reply(status, result)
+
+        def generate(self, model):
             try:
                 ticket = budget.reserve(model)
             except BudgetStorageError:
-                return self.reply(503, {"error": "budget_storage_unavailable", "attempts": 0})
+                return 503, {"error": "budget_storage_unavailable", "attempts": 0}
             if ticket is None:
-                return self.reply(429, {"model": model, "status": "budget_exceeded",
-                                       "attempts": 0, "duration_ms": 0, "usage": None,
-                                       "synthetic": True, "charge_state": "not_sent",
-                                       "simulated_cost_credits": 0})
+                return 429, {"model": model, "status": "budget_exceeded",
+                             "attempts": 0, "duration_ms": 0, "usage": None,
+                             "synthetic": True, "charge_state": "not_sent",
+                             "simulated_cost_credits": 0}
             status, result = route(port, model)
             try:
                 accounting = budget.finish(ticket, status, result)
             except BudgetStorageError:
                 # Do not retry or claim no charge after a dispatched request.
-                return self.reply(503, {"error": "budget_settlement_unavailable",
-                                       "charge_state": "uncertain", "attempts": result["attempts"]})
-            return self.reply(status, {**result, **accounting})
+                return 503, {"error": "budget_settlement_unavailable",
+                             "charge_state": "uncertain", "attempts": result["attempts"]}
+            return status, {**result, **accounting}
 
     return Gateway
 
@@ -267,6 +292,14 @@ def usage_snapshot(port, token):
         client.request("GET", "/v1/usage", headers={"Authorization": "Bearer " + token})
         response = client.getresponse()
         return response.status, decode(response.read(4097))
+
+
+
+def metrics_snapshot(port, token):
+    with closing(HTTPConnection(LOOPBACK, port, timeout=3)) as client:
+        client.request("GET", "/v1/metrics", headers={"Authorization": "Bearer " + token})
+        response = client.getresponse()
+        return response.status, decode(response.read(8193))
 
 
 def main():
@@ -307,10 +340,15 @@ def main():
         snapshot_status, snapshot = usage_snapshot(port, token)
         if snapshot_status != 200 or snapshot["available_credits"] != remaining:
             return 1
+        metrics_status, telemetry = metrics_snapshot(port, token)
+        if metrics_status != 200:
+            return 1
         if args.requests == 1:
-            print(json.dumps({**observations[0], "budget": snapshot}, indent=2))
+            print(json.dumps({**observations[0], "budget": snapshot,
+                              "metrics": telemetry}, indent=2))
         else:
-            print(json.dumps({"requests": observations, "budget": snapshot}, indent=2))
+            print(json.dumps({"requests": observations, "budget": snapshot,
+                              "metrics": telemetry}, indent=2))
     return 0
 
 

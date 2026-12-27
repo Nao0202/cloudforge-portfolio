@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "scenario": "recover",
+  "budget_credits": 16,
+  "requests": ["fast", "fast", "quality"]
+}

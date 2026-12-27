@@ -61,7 +61,7 @@ python3 -B -m scripts.verify_monitoring_mvp
 python3 -B -m scripts.check_history_restore
 ```
 
-前者は公開版の監視・合成AI Gateway回帰テスト141件と回復・未回復の疎通、後者は隔離した一時DBのバックアップ・復元試験です。起動済みの閲覧サーバーで履歴DBが消失・破損し、復元されると HTTP 200 → 503 → 200 となることも回帰テストで確認しています。
+前者は公開版の監視・合成AI Gateway回帰テスト149件と回復・未回復の疎通、後者は隔離した一時DBのバックアップ・復元試験です。起動済みの閲覧サーバーで履歴DBが消失・破損し、復元されると HTTP 200 → 503 → 200 となることも回帰テストで確認しています。
 
 ## 検証範囲
 
@@ -129,3 +129,16 @@ and
 ```
 
 同じ分母に `sli_success_within_250ms_total` を分子として使えば、成功かつ250ms以内の応答決定率を算出できます（説明用のしきい値で契約SLOではありません）。再起動を考慮し rate を時系列ごとに計算してから集約します。評価対象ゼロやデータ欠損を正常と見なさず、収集失敗は別途 `up` で監視する設計です。実際の長時間スクレイプ、PromQL評価、アラート配信、永続時系列ストレージは未検証です。仕様：[Prometheus exposition formats](https://prometheus.io/docs/instrumenting/exposition_formats/)。
+
+### 宣言的な合成AI環境の再現（Linux、Python標準ライブラリ）
+
+```bash
+state="$(mktemp -d)"
+python3 -B -m apps.api.ai_rehearsal init --profile examples/ai-rehearsal.json --state-dir "$state"
+python3 -B -m apps.api.ai_rehearsal run --profile examples/ai-rehearsal.json --state-dir "$state"
+python3 -B -m apps.api.ai_rehearsal run --profile examples/ai-rehearsal.json --state-dir "$state"
+```
+
+JSONの構成ファイルで合成シナリオ・架空予算・要求順序を宣言します。構成内容を正規化したSHA-256を結果に記録します（署名や改ざん検知ではありません）。初期化は明示的な一回だけで、通常の起動は必ず既存の台帳を開きます。上記例の初回は200・429・429、上流2試行、消費16 credits。二回目は再起動後も予算が残らず、上流0試行で全件拒否。設定外URL・モデル・重複キー、予算不一致、欠損台帳、アクセス権の緩いディレクトリやシンボリックリンクを拒否します。
+
+これは短時間で完結するローカル合成環境の構成管理で、常駐サービス・Terraform/Ansible・コンテナの実行・本番IaCではありません。台帳を保持したまま明示的にシナリオと要求順序を変えて比較できますが、予算上限は作成時の値に固定されます。所有者と親ディレクトリは信頼し、悪意ある同一ユーザーへの防御やロールバック検出は対象外です。実API、クラウド、料金は発生しません。

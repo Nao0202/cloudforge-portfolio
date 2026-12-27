@@ -13,6 +13,7 @@ import time
 from apps.api.ai_budget import Budget, DEFAULT_BUDGET, MODEL_POLICY, max_cost, usage_cost
 from apps.api.ai_budget_store import BudgetStorageError
 from apps.api.ai_metrics import GatewayMetrics, OUTCOMES
+from apps.api.ai_prometheus import CONTENT_TYPE, exposition
 
 LOOPBACK = "127.0.0.1"
 ROUTES = {"fast": "fixture-fast", "quality": "fixture-quality"}
@@ -58,8 +59,11 @@ class LocalHandler(BaseHTTPRequestHandler):
 
     def reply(self, status, data):
         body = json.dumps(data, separators=(",", ":")).encode("utf-8")
+        self.reply_bytes(status, body, "application/json")
+
+    def reply_bytes(self, status, body, content_type):
         self.send_response(status)
-        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         try:
@@ -206,6 +210,11 @@ def gateway_handler(port, token, budget):
             return True
 
         def do_GET(self):
+            if self.path == "/metrics":
+                if self.authorized("/metrics"):
+                    return self.reply_bytes(200, exposition(metrics.snapshot()).encode("utf-8"),
+                                            CONTENT_TYPE)
+                return
             if self.path == "/v1/metrics":
                 if self.authorized("/v1/metrics"):
                     return self.reply(200, metrics.snapshot())
@@ -309,6 +318,8 @@ def main():
     parser.add_argument("--budget", type=int, default=DEFAULT_BUDGET,
                         help="session limit of fictional credits (not currency)")
     parser.add_argument("--requests", type=int, choices=range(1, 11), default=1)
+    parser.add_argument("--prometheus", action="store_true",
+                        help="emit authenticated local Prometheus text instead of JSON")
     args = parser.parse_args()
     try:
         Budget(args.budget)
@@ -343,7 +354,17 @@ def main():
         metrics_status, telemetry = metrics_snapshot(port, token)
         if metrics_status != 200:
             return 1
-        if args.requests == 1:
+        if args.prometheus:
+            with closing(HTTPConnection(LOOPBACK, port, timeout=3)) as client:
+                client.request("GET", "/metrics", headers={"Authorization": "Bearer " + token})
+                response = client.getresponse()
+                if response.status != 200 or response.getheader("Content-Type") != CONTENT_TYPE:
+                    return 1
+                body = response.read(16385)
+                if len(body) > 16384:
+                    return 1
+                print(body.decode("utf-8"), end="")
+        elif args.requests == 1:
             print(json.dumps({**observations[0], "budget": snapshot,
                               "metrics": telemetry}, indent=2))
         else:

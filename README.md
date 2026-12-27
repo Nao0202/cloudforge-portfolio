@@ -61,7 +61,7 @@ python3 -B -m scripts.verify_monitoring_mvp
 python3 -B -m scripts.check_history_restore
 ```
 
-前者は公開版の監視・合成AI Gateway回帰テスト133件と回復・未回復の疎通、後者は隔離した一時DBのバックアップ・復元試験です。起動済みの閲覧サーバーで履歴DBが消失・破損し、復元されると HTTP 200 → 503 → 200 となることも回帰テストで確認しています。
+前者は公開版の監視・合成AI Gateway回帰テスト141件と回復・未回復の疎通、後者は隔離した一時DBのバックアップ・復元試験です。起動済みの閲覧サーバーで履歴DBが消失・破損し、復元されると HTTP 200 → 503 → 200 となることも回帰テストで確認しています。
 
 ## 検証範囲
 
@@ -101,10 +101,31 @@ python3 -B -m unittest discover -s tests -p test_observation_ai_budget_store.py 
 python3 -B -m apps.api.ai_gateway --scenario recover --budget 16 --requests 2
 ```
 
-認証付き `/v1/metrics` で検証済み要求の開始・処理中・応答決定と上流試行回数、モデル別・固定理由別の成功/失敗、処理時間の累積バケット・合計・最大値を読み取れます。例では回復した1要求（2試行）と予算拒否1要求（0試行）を区別します。予算拒否はサービス評価の分母から除外し、対象ゼロはnull。250ms以下の成功割合は説明用で、実SLOではありません。認証失敗と不正入力は集計外、応答決定と配信成功も区別します。未知の試行回数を0と扱いません。台帳障害でもメトリクスを参照でき、Gatewayの再起動でメトリクスはリセットされます（SQLite予算は別）。実モデル、外部通信、時系列集約、監視サービス連携は未検証です。
+認証付き `/v1/metrics` で検証済み要求の開始・処理中・応答決定と上流試行回数、モデル別・固定理由別の成功/失敗、処理時間の累積バケット・合計・最大値を読み取れます。例では回復した1要求（2試行）と予算拒否1要求（0試行）を区別します。予算拒否はサービス評価の分母から除外し、対象ゼロはnull。250ms以下の成功割合は説明用で、実SLOではありません。認証失敗と不正入力は集計外、応答決定と配信成功も区別します。未知の試行回数を0と扱いません。台帳障害でもメトリクスを参照でき、Gatewayの再起動でメトリクスはリセットされます（SQLite予算は別）。実モデル、外部通信、時系列集約、実Prometheusサービス連携は未検証です。
 
 ## 今後の計画
 
 ローカルの運用・検証の再現性を土台に、インフラ構築の標準化（IaC/CI）や、AIサービス向けの可用性・利用量・コスト・エラー管理を段階的に検証する予定です。実クラウド・実AI APIへの接続はまだ行っていません。
 
 実装・テストにはAI支援を利用しています。
+
+### Prometheus形式のローカル検証
+
+```bash
+python3 -B -m apps.api.ai_gateway --scenario recover --budget 16 --requests 2 --prometheus
+```
+
+認証付きのループバック `/metrics` から Prometheus text 0.0.4 形式を取得します。JSONと同一のスナップショットを固定のモデル・失敗理由ラベルへ変換し、リクエストやトークンをラベルに含めません。処理中のみ gauge、上流試行・応答決定・SLIの分子分母は counter、処理時間は秒単位の classic histogram（累積、+Inf=count）です。実際の Prometheus サーバーは起動していません。
+
+将来の時系列連携時のクエリ例（未実行、単一監視対象を想定）：
+
+```promql
+(
+  sum(rate(cloudforge_ai_gateway_sli_success_total[5m]))
+  / sum(rate(cloudforge_ai_gateway_sli_eligible_total[5m]))
+)
+and
+(sum(rate(cloudforge_ai_gateway_sli_eligible_total[5m])) > 0)
+```
+
+同じ分母に `sli_success_within_250ms_total` を分子として使えば、成功かつ250ms以内の応答決定率を算出できます（説明用のしきい値で契約SLOではありません）。再起動を考慮し rate を時系列ごとに計算してから集約します。評価対象ゼロやデータ欠損を正常と見なさず、収集失敗は別途 `up` で監視する設計です。実際の長時間スクレイプ、PromQL評価、アラート配信、永続時系列ストレージは未検証です。仕様：[Prometheus exposition formats](https://prometheus.io/docs/instrumenting/exposition_formats/)。

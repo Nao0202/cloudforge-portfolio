@@ -61,7 +61,7 @@ python3 -B -m scripts.verify_monitoring_mvp
 python3 -B -m scripts.check_history_restore
 ```
 
-前者は公開版の監視・合成AI Gateway回帰テスト157件と回復・未回復の疎通、後者は隔離した一時DBのバックアップ・復元試験です。起動済みの閲覧サーバーで履歴DBが消失・破損し、復元されると HTTP 200 → 503 → 200 となることも回帰テストで確認しています。
+前者は公開版の監視・合成AI Gateway回帰テスト168件と回復・未回復の疎通、後者は隔離した一時DBのバックアップ・復元試験です。起動済みの閲覧サーバーで履歴DBが消失・破損し、復元されると HTTP 200 → 503 → 200 となることも回帰テストで確認しています。
 
 ## 検証範囲
 
@@ -167,3 +167,42 @@ cp examples/ai-rehearsal.json "$work/profile.json"
 同じソース内容なら出力パスに依存せず同一バイト列になるよう、収録順序・時刻・属性を固定し、圧縮を行いません。ビルドはSHA-256と収録件数を表示し、存在する出力を上書きしません。完全なアーカイブを準備してから同一ディレクトリ内で公開し、失敗時の一時ファイルを除去します。シンボリックリンクや親パスの遡りを拒否するため、信頼できる所有者の実ディレクトリで操作してください（同時に悪意のある所有者が変更する環境を保護するものではありません）。
 
 起動にリポジトリのカレントディレクトリや外部依存を必要としません。構成と私有台帳はパッケージ外で管理し、同じ台帳を開き直すことで再起動後も予算消費・不明結果の保留を引き継ぎます。パッケージ再生成・交換は予算台帳を初期化しません。設定が不正、台帳が欠損または予算不一致の場合は停止し、自動再作成しません。これはローカル合成環境の配布手順であって、署名、実API接続、実料金、CI上での配布、コンテナ展開、本番運用ではありません。
+
+### 設定の昇格・切戻し（合成リハーサル）
+
+既存の同じ私有台帳を利用して設定選択だけを管理できます。明示的な
+`init` で台帳を一度だけ作成し、`promote` で有効設定を選びます。
+選択済みの環境は `run-managed` で実行します。通常の `run --profile`
+は選択ファイルが存在する場合に拒否されます。
+
+```bash
+work="$(mktemp -d)"
+mkdir -m 700 "$work/state"
+(
+  umask 077
+  printf '%s\n' '{"version":1,"scenario":"success","budget_credits":64,"requests":["fast"]}' > "$work/good.json"
+  printf '%s\n' '{"version":1,"scenario":"timeout","budget_credits":64,"requests":["fast"]}' > "$work/bad.json"
+)
+python3 -B -m apps.api.ai_rehearsal init --profile "$work/good.json" --state-dir "$work/state"
+python3 -B -m apps.api.ai_rehearsal promote --profile "$work/good.json" --state-dir "$work/state"
+python3 -B -m apps.api.ai_rehearsal run-managed --state-dir "$work/state"
+python3 -B -m apps.api.ai_rehearsal promote --profile "$work/bad.json" --state-dir "$work/state"
+python3 -B -m apps.api.ai_rehearsal run-managed --state-dir "$work/state"
+python3 -B -m apps.api.ai_rehearsal rollback --state-dir "$work/state"
+python3 -B -m apps.api.ai_rehearsal run-managed --state-dir "$work/state"
+```
+
+同じアクションを単一ファイルパッケージの入口でも利用できます。
+昇格元の設定は所有者のみアクセス可能な通常ファイルに置きます。
+私有選択ファイルは正規化設定・SHA-256・台帳の識別子・固定予算と
+デバイス/ inode を照合します。昇格・切戻しは設定の選択だけを同一
+ディレクトリで原子的に置換し、予算台帳には書き戻しません。
+切戻し後も確定消費、結果不明の保留、未確定予約は残ります。
+破損・選択欠損・台帳置換・上限不一致時には実行を停止し、台帳を
+再作成しないで原因を確認します。以前の設定がない場合も切戻しません。
+同じ設定の再昇格は拒否され、切戻しは有効と直前の設定を交換します。
+
+信頼できる単一のローカル運用者による直列操作が前提です。複数運用者の
+同時変更、悪意ある同一所有者による両ファイルの置換、古いバックアップの
+復元、電源喪失時の耐久性、電子署名、実プロバイダ接続は対象外です。
+台帳と選択を削除して再初期化することは切戻しではありません。

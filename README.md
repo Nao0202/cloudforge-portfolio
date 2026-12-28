@@ -61,7 +61,7 @@ python3 -B -m scripts.verify_monitoring_mvp
 python3 -B -m scripts.check_history_restore
 ```
 
-前者は公開版の監視・合成AI Gateway回帰テスト149件と回復・未回復の疎通、後者は隔離した一時DBのバックアップ・復元試験です。起動済みの閲覧サーバーで履歴DBが消失・破損し、復元されると HTTP 200 → 503 → 200 となることも回帰テストで確認しています。
+前者は公開版の監視・合成AI Gateway回帰テスト157件と回復・未回復の疎通、後者は隔離した一時DBのバックアップ・復元試験です。起動済みの閲覧サーバーで履歴DBが消失・破損し、復元されると HTTP 200 → 503 → 200 となることも回帰テストで確認しています。
 
 ## 検証範囲
 
@@ -142,3 +142,28 @@ python3 -B -m apps.api.ai_rehearsal run --profile examples/ai-rehearsal.json --s
 JSONの構成ファイルで合成シナリオ・架空予算・要求順序を宣言します。構成内容を正規化したSHA-256を結果に記録します（署名や改ざん検知ではありません）。初期化は明示的な一回だけで、通常の起動は必ず既存の台帳を開きます。上記例の初回は200・429・429、上流2試行、消費16 credits。二回目は再起動後も予算が残らず、上流0試行で全件拒否。設定外URL・モデル・重複キー、予算不一致、欠損台帳、アクセス権の緩いディレクトリやシンボリックリンクを拒否します。
 
 これは短時間で完結するローカル合成環境の構成管理で、常駐サービス・Terraform/Ansible・コンテナの実行・本番IaCではありません。台帳を保持したまま明示的にシナリオと要求順序を変えて比較できますが、予算上限は作成時の値に固定されます。所有者と親ディレクトリは信頼し、悪意ある同一ユーザーへの防御やロールバック検出は対象外です。実API、クラウド、料金は発生しません。
+
+### 再現可能な単一ファイルパッケージ（Linux、Python標準ライブラリ）
+
+リポジトリのルートで、合成AIリハーサルの実行コードだけをZIP形式のPythonアプリにまとめます。収録するのは固定6モジュールと空のパッケージ初期化2ファイル、起動用ファイルの計9ファイルです。設定、予算台帳、内部文書、環境変数を収録しません。
+
+```bash
+repo="$(pwd -P)"
+work="$(mktemp -d)"
+python3 -B -m scripts.build_ai_rehearsal --source-root "$repo" --output "$work/rehearsal.pyz"
+python3 -B -m scripts.build_ai_rehearsal --source-root "$repo" --output "$work/rehearsal-copy.pyz"
+cmp "$work/rehearsal.pyz" "$work/rehearsal-copy.pyz"
+
+mkdir -m 700 "$work/state" "$work/other"
+cp examples/ai-rehearsal.json "$work/profile.json"
+(
+  cd "$work/other"
+  python3 -I -B "$work/rehearsal.pyz" init --profile "$work/profile.json" --state-dir "$work/state"
+  python3 -I -B "$work/rehearsal.pyz" run --profile "$work/profile.json" --state-dir "$work/state"
+  python3 -I -B "$work/rehearsal.pyz" run --profile "$work/profile.json" --state-dir "$work/state"
+)
+```
+
+同じソース内容なら出力パスに依存せず同一バイト列になるよう、収録順序・時刻・属性を固定し、圧縮を行いません。ビルドはSHA-256と収録件数を表示し、存在する出力を上書きしません。完全なアーカイブを準備してから同一ディレクトリ内で公開し、失敗時の一時ファイルを除去します。シンボリックリンクや親パスの遡りを拒否するため、信頼できる所有者の実ディレクトリで操作してください（同時に悪意のある所有者が変更する環境を保護するものではありません）。
+
+起動にリポジトリのカレントディレクトリや外部依存を必要としません。構成と私有台帳はパッケージ外で管理し、同じ台帳を開き直すことで再起動後も予算消費・不明結果の保留を引き継ぎます。パッケージ再生成・交換は予算台帳を初期化しません。設定が不正、台帳が欠損または予算不一致の場合は停止し、自動再作成しません。これはローカル合成環境の配布手順であって、署名、実API接続、実料金、CI上での配布、コンテナ展開、本番運用ではありません。

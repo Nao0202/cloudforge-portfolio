@@ -388,3 +388,45 @@ CLI と `/status.json` の `ai_budget` は同じ契約です。割当済み (`as
 `--budget-root` を指定できるのは `scope-status` と `serve-scope` のみです。指定しない従来の出力には予算情報を追加しません。
 予算の読み取りは監視とは別のスナップショットで、取得中に並行更新される複数台帳の原子的な集計ではありません。
 信頼できる単一所有者による直列の合成検証であり、実AI接続・実料金、複数事業の全体集計、マルチテナント認可、予算rootの再初期化は行いません。
+
+### 事業別AI予算の復旧診断（合成データ・読み取り専用）
+
+予算の保留や確定消費を、古いコピーの再登録で失わないための診断です。
+更新処理を停止した、単一の信頼できるローカル所有者の隔離環境だけで使用します。
+この例は新規の合成台帳だけを作ります。既存台帳を削除・初期化しないでください。
+
+```bash
+(
+set -eu
+umask 077
+work="$(mktemp -d)"
+python3 -B -m apps.api.synthetic_monitor run-manifest "$work/monitor.sqlite" --manifest examples/project-manifest-three.json
+python3 -B -m apps.api.scope_budget_registry init "$work/monitor.sqlite" "$work/budget" --allocation project-a:dev:32 --allocation project-b:dev:48
+printf '%s\n' '{"version":1,"scenario":"success","budget_credits":32,"requests":["fast"]}' > "$work/profile.json"
+python3 -B -m apps.api.scoped_ai_rehearsal init --monitor-db "$work/monitor.sqlite" --budget-root "$work/budget" --state-dir "$work/selection" --project project-a --environment dev --profile "$work/profile.json"
+python3 -B -m apps.api.scoped_ai_rehearsal run-managed --monitor-db "$work/monitor.sqlite" --budget-root "$work/budget" --state-dir "$work/selection" --project project-a --environment dev
+preflight() {
+  action="$1"; shift
+  python3 -B -m apps.api.scoped_recovery_preflight "$action" --monitor-db "$work/monitor.sqlite" --budget-root "$work/budget" --state-dir "$work/selection" --project project-a --environment dev "$@"
+}
+preflight checkpoint > "$work/checkpoint.json"
+# この合成例の pin 計算。運用では別の信頼できる保存先へ記録し、検証時に再計算して採用しない。
+expected="$(sha256sum "$work/checkpoint.json" | cut -d ' ' -f 1)"
+mkdir -m 700 "$work/backup"
+cp "$work/monitor.sqlite" "$work/backup/monitor.sqlite"
+cp -a "$work/budget" "$work/backup/budget"
+cp -a "$work/selection" "$work/backup/selection"
+preflight verify-live --checkpoint "$work/checkpoint.json" --expected-sha256 "$expected"
+python3 -B -m apps.api.scoped_recovery_preflight verify-backup --backup-root "$work/backup" --project project-a --environment dev --checkpoint "$work/checkpoint.json" --expected-sha256 "$expected"
+)
+```
+
+`checkpoint` は owner-private の正規化JSON証拠を標準出力へ返します。全割当の合成台帳、監視DB、登録、指定scopeの設定選択について、内容・識別情報・架空予算を照合します。証拠ファイルは外部公開せず、改行込みの SHA-256 を別の信頼できる場所へ保存します。証拠は64KiB、各ファイルは64MiB以下。監視DBを含むファイルは所有者のみがアクセスできる通常ファイルを要求します。バックアップは例の固定構成のみで、リンクや余分なファイル、SQLite sidecar は拒否します。
+
+- `checkpoint_matched`：指定したpinと現存原本が一致。選択scopeの架空予算5項目を表示。
+- `backup_integrity_matched`：固定バックアップの内容が指定したpinの証拠と一致。元の実ファイルIDとは異なり得るため、予算表示は `null`。
+- `blocked`：欠損、改変、他scope、pin不一致、古い証拠と更新後の原本など。予算表示は `null`、終了コードは非0。
+
+いずれの診断結果も `resume_allowed: false`。原本の欠損後もコピーのバイト一致は調べられますが、台帳の移行・復元・再登録・実行再開はしません。古いpinと古いコピーが一致しても最新性・真正性を保証しません。独立pinの安全な外部保管は運用者の責任です。複数ファイルの原子的スナップショット、並行操作、悪意ある特権所有者、物理障害からの復旧、実クラウド・実料金は検証していません。診断時はファイル内容・mtime・inodeとディレクトリ構成を変更しません（atimeは対象外）。
+
+試験: `python3 -B -m unittest discover -s tests -p test_scoped_recovery_preflight_independent.py -v`。

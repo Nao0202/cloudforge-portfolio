@@ -12,7 +12,7 @@ from threading import Event, Thread
 from .observation import Outcome, Report
 from .observation_dashboard import open_dashboard, serve_dashboard, show_dashboard
 from .observation_history import (
-    PRIMARY_TARGET, REFERENCE_TARGET, create_history, incident_events, incident_windows, read_history, read_full_snapshot, record, record_heartbeat,
+    PRIMARY_TARGET, REFERENCE_TARGET, create_history, incident_events, incident_windows, read_history, read_full_snapshot, read_scoped_snapshot, record, record_heartbeat,
 )
 from .observation_status import current_status
 from .process_fixture import run_process_fixture
@@ -111,9 +111,11 @@ def configured_targets(compare: bool) -> tuple[str, ...]:
 def run_observations(
     path: Path, *, cycles: int = 1, interval: float = 0.0, compare: bool = False,
     scenario: str = RECOVERY, process_fixture: bool = False, job_fixture: bool = False, resource_fixture: bool = False,
+    scoped: bool = False,
 ) -> None:
     validate_observation_options(cycles, interval)
-    create_history(path, targets=configured_targets(compare), process_fixture=process_fixture, job_fixture=job_fixture, resource_fixture=resource_fixture)
+    create_history(path, targets=configured_targets(compare), process_fixture=process_fixture,
+                   job_fixture=job_fixture, resource_fixture=resource_fixture, scoped=scoped)
     collect_observations(path, cycles, interval, Event(), compare=compare, scenario=scenario)
     if process_fixture:
         run_process_fixture(path)
@@ -159,7 +161,7 @@ def watch_observations(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("run", "history", "demo", "serve", "watch", "events", "incidents", "status", "deliver-local", "process-history", "job-history", "resource-history"))
+    parser.add_argument("command", choices=("run", "history", "demo", "serve", "watch", "events", "incidents", "status", "deliver-local", "process-history", "job-history", "resource-history", "run-scoped", "scope-status"))
     parser.add_argument("database", type=Path, help="local SQLite history file")
     parser.add_argument("--port", type=int, default=8766, help="loopback dashboard port")
     parser.add_argument("--cycles", type=int, default=None,
@@ -174,7 +176,14 @@ def main() -> None:
     parser.add_argument("--process-fixture", action="store_true", help="run fixed local child process trial (run/demo only)")
     parser.add_argument("--job-fixture", action="store_true", help="record fixed synthetic task snapshots (run/demo only)")
     parser.add_argument("--resource-fixture", action="store_true", help="record fixed synthetic resource data (run/demo only)")
+    parser.add_argument("--project", help="fixed synthetic project ID (scope-status only)")
+    parser.add_argument("--environment", help="fixed synthetic environment ID (scope-status only)")
     args = parser.parse_args()
+    if args.command == "scope-status":
+        if args.project is None or args.environment is None:
+            parser.error("scope-status requires --project and --environment")
+    elif args.project is not None or args.environment is not None:
+        parser.error("--project and --environment apply only to scope-status")
     if args.resource_fixture and args.command not in ("run", "demo"):
         parser.error("--resource-fixture applies only to run and demo")
     if args.job_fixture and args.command not in ("run", "demo"):
@@ -183,10 +192,10 @@ def main() -> None:
         parser.error("--process-fixture applies only to run and demo")
     if args.agent_db is not None and args.command not in ("status", "serve"):
         parser.error("--agent-db applies only to status and serve")
-    monitoring = args.command in ("run", "demo", "watch")
+    monitoring = args.command in ("run", "demo", "watch", "run-scoped")
     if not monitoring and (args.cycles is not None or args.interval is not None
                            or args.compare or args.scenario is not None):
-        parser.error("--cycles, --interval, --compare and --scenario apply only to run, demo and watch")
+        parser.error("--cycles, --interval, --compare and --scenario apply only to run, demo, watch and run-scoped")
     scenario = args.scenario or RECOVERY
     cycles = 1 if args.cycles is None else args.cycles
     interval = (1.0 if cycles > 1 else 0.0) if args.interval is None else args.interval
@@ -197,10 +206,23 @@ def main() -> None:
             watch_observations(args.database, args.port, cycles, interval, compare=args.compare, scenario=scenario)
             return
         if monitoring:
-            run_observations(args.database, cycles=cycles, interval=interval, compare=args.compare, scenario=scenario,
-                             process_fixture=args.process_fixture, job_fixture=args.job_fixture, resource_fixture=args.resource_fixture)
+            run_observations(args.database, cycles=cycles, interval=interval,
+                             compare=args.compare or args.command == "run-scoped", scenario=scenario,
+                             process_fixture=args.process_fixture, job_fixture=args.job_fixture,
+                             resource_fixture=args.resource_fixture, scoped=args.command == "run-scoped")
         if args.command == "deliver-local":
             print(json.dumps(deliver_local(args.database), indent=2))
+        elif args.command == "scope-status":
+            targets, rows, registry = read_scoped_snapshot(args.database, args.project, args.environment)
+            now = datetime.now(timezone.utc)
+            status = current_status(rows, targets=targets, heartbeat=None, now=now)
+            events = incident_events(rows)
+            print(json.dumps({
+                "scope": {"project_id": args.project, "environment_id": args.environment},
+                "evaluated_at": status["evaluated_at"],
+                "registry": registry, "targets": status["targets"], "history": rows,
+                "events": events, "incidents": incident_windows(events),
+            }, indent=2))
         elif args.command == "status":
             targets, rows, heartbeat, process_rows, job_rows, resource_rows, registry = read_full_snapshot(args.database)
             view = current_status(rows, targets=targets, heartbeat=heartbeat, now=datetime.now(timezone.utc),

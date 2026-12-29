@@ -206,3 +206,36 @@ python3 -B -m apps.api.ai_rehearsal run-managed --state-dir "$work/state"
 同時変更、悪意ある同一所有者による両ファイルの置換、古いバックアップの
 復元、電源喪失時の耐久性、電子署名、実プロバイダ接続は対象外です。
 台帳と選択を削除して再初期化することは切戻しではありません。
+
+### 複数の合成事業：監視履歴の論理分離（P2 初期機能）
+
+`run-scoped` は新規の v2 SQLite 履歴だけを作成します。固定の合成登録は
+`project-a / dev / http` → `primary` と `project-b / dev / http` → `reference`。
+局所サービス名は同じでも、観測・障害の全体 ID は別です。
+
+```bash
+state="$(mktemp -d)"
+python3 -B -m apps.api.synthetic_monitor run-scoped "$state/history.sqlite3"
+python3 -B -m apps.api.synthetic_monitor scope-status "$state/history.sqlite3" --project project-a --environment dev
+python3 -B -m apps.api.synthetic_monitor scope-status "$state/history.sqlite3" --project project-b --environment dev
+```
+
+既定の回復シナリオでは A が OK → タイムアウト（DEGRADED）→ OK、B は常に OK。
+A の障害・回復履歴は B に出ません。`--scenario persistent-timeout` を指定した別の新規 DB では
+A の障害が未回復のまま残ります。観測から30秒以上経過した時の現在状態は UNKNOWN で、
+障害履歴が回復扱いになるわけではありません。`deliver-local` は合成の異常通知をローカル受信記録に保存し、
+同じ受信を繰り返しません。既存 DB への `run-scoped` 再実行、未登録 project/environment、v0/v1 履歴への
+`scope-status`、欠損・不整合・改変された固定登録は拒否します。既存 v0/v1 は移行せず通常の `status` 等で読めます。
+
+合成復元の確認は `scripts.check_history_restore` の `read_backup_snapshot`、`copy_history`、
+`verify_restored` を使います。元 DB は読み取り専用で退避先と復元先は必ず新規ファイル。
+復元後の `scope-status` で対象・履歴・未回復障害、`deliver-local` で受信記録の再送抑止を確認します。
+現在状態は時刻依存なので、復元前後の JSON 全体一致ではなく、永続の観測時刻・履歴と registry/receipt を照合します。
+不正な所属情報がある場合は元のデータに手を加えず安全側に停止し、再作成・上書きで直しません。
+
+この機能は単一の信頼済みローカル利用者向けの読み取り論理分離で、ログイン認証・テナント間の認可や真正性保護ではありません。
+通常の `status` は全体表示で、観測の sequence は DB 全体で付与されるため事業別履歴で飛ぶことがあります。
+共通 collector、Agent、process、job、resource、AI 予算等はまだ scope に帰属させません。
+DB 所有者が登録表ごと消去して旧形式に偽装する操作、DDL・行データ全体の改ざんを検出する署名や認可は対象外です。
+任意事業の設定による登録、統合 Web UI、AI 利用量・コストの事業別配分、実サービス接続・課金は別工程。
+今回のデモは固定ループバックだけです。

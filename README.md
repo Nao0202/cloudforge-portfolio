@@ -326,6 +326,41 @@ python3 -B -m apps.api.scope_budget_registry status "$state/monitor.sqlite" "$st
 未割当は正常終了、不明は終了コード1、不正なCLI引数は2です。別所属の登録が不整合な場合も全体を安全側に停止します。
 初期化中断で残ったrootを再利用しないでください。新しい明示rootを別に作成する必要があります。
 
-信頼できる単一ローカル所有者の合成運用に限定します。複数root横断の予算管理、古いバックアップへの巻き戻しや所有者による完全改変耐性、実サービス認可・実課金、managed profile 実行や Web UI への予算表示は対象外です。
+信頼できる単一ローカル所有者の合成運用に限定します。複数root横断の予算管理、古いバックアップへの巻き戻しや所有者による完全改変耐性、実サービス認可・実課金、Web UI への予算表示は対象外です。設定昇格・切り戻しとの接続は次節を参照。
 
 既存の予算rootを削除して初期化し直さないでください。全体を消去して再作成する操作は外部の信頼基準なしでは検出できません。複数台帳にまたがる同時刻の原子的な集計ではなく、他の処理が更新していない状態で直列に参照してください。
+
+
+### 事業別予算を維持する設定昇格・切り戻し（ローカル合成）
+
+既に登録済みの合成監視と予算台帳に対し、事業・環境を指定して独立した設定選択ディレクトリを初期化します。
+予算の再初期化は行いません。設定には許可済みの合成シナリオ・モデル・架空上限だけを指定します。
+
+```bash
+state="$(mktemp -d)"
+python3 -B -m apps.api.synthetic_monitor run-manifest "$state/monitor.sqlite" --manifest examples/project-manifest-three.json
+python3 -B -m apps.api.scope_budget_registry init "$state/monitor.sqlite" "$state/budget-root" --allocation project-a:dev:32 --allocation project-b:dev:32
+printf '%s\n' '{"version":1,"scenario":"success","budget_credits":32,"requests":["fast"]}' > "$state/success.json"
+printf '%s\n' '{"version":1,"scenario":"timeout","budget_credits":32,"requests":["fast"]}' > "$state/timeout.json"
+scoped() {
+  action="$1"; shift
+  python3 -B -m apps.api.scoped_ai_rehearsal "$action" --monitor-db "$state/monitor.sqlite" --budget-root "$state/budget-root" --state-dir "$state/selection-a" --project project-a --environment dev "$@"
+}
+scoped init --profile "$state/success.json"
+scoped run-managed
+scoped promote --profile "$state/timeout.json"
+scoped run-managed
+scoped rollback
+scoped run-managed
+python3 -B -m apps.api.scope_budget_registry status "$state/monitor.sqlite" "$state/budget-root" --project project-b --environment dev
+```
+
+成功で16クレジットが確定し、タイムアウトで16が不確定として保留されます。
+設定の切り戻しをしても予算を返金せず、次の要求は上流呼び出し0件の予算拒否となります。
+別事業の台帳は変化しません。CLI出力は合成モデルの判断結果、設定ハッシュと架空予算5項目だけを返し、内部台帳IDやパスを出しません。
+
+選択ディレクトリは予算rootの外に新設し、監視登録・全割当・選択対象のファイル同一性・台帳の所属/ID/上限・正規化設定のハッシュを照合します。
+初期化後に選択や台帳の欠損・置換・他所属への流用、上限変更、余計なファイルがあれば実行を中止し、自動修復や再初期化はしません。
+昇格と切り戻しが変更するのは選択ファイルだけです。異常時は原因を調査し、予算rootや選択を削除して再開しないでください。
+
+信頼された単一ローカル所有者による直列操作の合成デモです。実プロバイダ接続、課金、本番認証・認可、複数の同時運用者、分散トランザクション、特権所有者による全体の書換えや旧バックアップの巻き戻し、電源断時の耐久性保証、Web UIへの予算表示は対象外です。設定変更が成功する前後にクラッシュした場合は、実際の選択と台帳の状態を別途確認します。

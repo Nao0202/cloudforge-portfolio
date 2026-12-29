@@ -239,3 +239,34 @@ A の障害が未回復のまま残ります。観測から30秒以上経過し�
 DB 所有者が登録表ごと消去して旧形式に偽装する操作、DDL・行データ全体の改ざんを検出する署名や認可は対象外です。
 任意事業の設定による登録、統合 Web UI、AI 利用量・コストの事業別配分、実サービス接続・課金は別工程。
 今回のデモは固定ループバックだけです。
+
+### 構成ファイルから合成事業を登録（v3）
+
+固定 v2 履歴は変更せず、`run-manifest` は版付き JSON を検証して新しい v3 履歴だけを作成します。
+`project_id.environment_id.local_service_id` が全体で一意な対象 ID です。
+`fixture` は固定の `primary`（シナリオに従う合成ルート）または `reference`（常に成功する合成ルート）だけ。
+実 URL・ホスト・接続文字列・資格情報を構成に渡せません。
+
+```bash
+state="$(mktemp -d)"
+python3 -B -m apps.api.synthetic_monitor run-manifest "$state/two.sqlite3" --manifest examples/project-manifest.json
+python3 -B -m apps.api.synthetic_monitor scope-status "$state/two.sqlite3" --project project-a --environment dev
+python3 -B -m apps.api.synthetic_monitor run-manifest "$state/three.sqlite3" --manifest examples/project-manifest-three.json
+python3 -B -m apps.api.synthetic_monitor scope-status "$state/three.sqlite3" --project project-c --environment staging
+```
+
+3事業の例は同じ `http` という局所サービス名を異なる所属で利用します。
+JSONの版・必須キー・文字種・重複・件数（1〜8）・入力サイズ（16 KiB）・通常ファイルを検証します。
+登録時の正規化構成と SHA-256、対象・所属を同じ DB に保存し、読み取り・書き込み・復元確認で照合します。
+元の構成ファイルを後から変更しても、既存 DB の所属は変わりません。既存 DB を再作成・上書きしません。
+旧 v0/v1/v2 の読み取りと既存 CLI は維持し、自動移行しません。
+`scope-status` は指定された事業・環境だけを返し、通常の `status` や履歴表示は単一ローカル所有者向けの全体参照です。
+
+`--scenario persistent-timeout` で未回復障害を記録する別の新規 DB を作れます。
+`deliver-local` の合成受信記録と所属・観測をバックアップ/復元で照合し、
+復元後の現在状態は観測鮮度によって変わることに留意します。
+不整合は安全側に停止し、欠落した登録を推測しません。
+
+これは固定ループバックを構成で割り当てる合成オンボードです。複数サービスが同じ fixture を共有する場合、
+独立した実ホストの動作を証明したことにはなりません。DB とダイジェストを同時に改変できる特権所有者からの
+真正性保護、マルチテナント認可、実端末接続、AI 利用量・予算の事業別配分、統合 UI は対象外です。

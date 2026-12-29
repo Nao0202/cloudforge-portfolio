@@ -1,0 +1,1 @@
+{"version":1,"services":[{"project_id":"project-a","environment_id":"dev","local_service_id":"http","fixture":"primary"},{"project_id":"project-b","environment_id":"dev","local_service_id":"http","fixture":"reference"},{"project_id":"project-c","environment_id":"staging","local_service_id":"http","fixture":"reference"}]}

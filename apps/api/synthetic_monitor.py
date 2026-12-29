@@ -19,6 +19,7 @@ from .process_fixture import run_process_fixture
 from .job_observation import run_job_fixture
 from .resource_observation import run_resource_fixture
 from .observation_receipts import deliver_local
+from .project_manifest import load_manifest, target_id
 
 
 RECOVERY = "recovery"
@@ -38,6 +39,14 @@ def collect_observations(
     scenario: str = RECOVERY,
 ) -> None:
     """Record bounded serial observations in an initialized history file."""
+    registry = read_full_snapshot(path)[-1]
+    routes = ((PRIMARY_TARGET, "/health"),)
+    if compare:
+        routes += ((REFERENCE_TARGET, "/reference"),)
+    if registry is not None and registry.get('version') == 3:
+        allowed = {'primary': '/health', 'reference': '/reference'}
+        routes = tuple((target_id(row), allowed[row['fixture']])
+                       for row in registry['manifest']['services'])
     release = Event()
     stall = Event()
     unavailable = Event()
@@ -61,9 +70,6 @@ def collect_observations(
     with ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as server:
         worker = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05})
         worker.start()
-        routes = ((PRIMARY_TARGET, "/health"),)
-        if compare:
-            routes += ((REFERENCE_TARGET, "/reference"),)
         try:
             for index in range(3 * cycles):
                 failing = (index > 0 if scenario in (PERSISTENT_TIMEOUT, PERSISTENT_HTTP_503)
@@ -111,11 +117,16 @@ def configured_targets(compare: bool) -> tuple[str, ...]:
 def run_observations(
     path: Path, *, cycles: int = 1, interval: float = 0.0, compare: bool = False,
     scenario: str = RECOVERY, process_fixture: bool = False, job_fixture: bool = False, resource_fixture: bool = False,
-    scoped: bool = False,
+    scoped: bool = False, manifest=None,
 ) -> None:
     validate_observation_options(cycles, interval)
-    create_history(path, targets=configured_targets(compare), process_fixture=process_fixture,
-                   job_fixture=job_fixture, resource_fixture=resource_fixture, scoped=scoped)
+    if manifest is not None:
+        if compare or scoped or process_fixture or job_fixture or resource_fixture:
+            raise ValueError('manifest cannot be combined with other registration or fixtures')
+        create_history(path, manifest=manifest)
+    else:
+        create_history(path, targets=configured_targets(compare), process_fixture=process_fixture,
+                       job_fixture=job_fixture, resource_fixture=resource_fixture, scoped=scoped)
     collect_observations(path, cycles, interval, Event(), compare=compare, scenario=scenario)
     if process_fixture:
         run_process_fixture(path)
@@ -161,7 +172,7 @@ def watch_observations(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("run", "history", "demo", "serve", "watch", "events", "incidents", "status", "deliver-local", "process-history", "job-history", "resource-history", "run-scoped", "scope-status"))
+    parser.add_argument("command", choices=("run", "history", "demo", "serve", "watch", "events", "incidents", "status", "deliver-local", "process-history", "job-history", "resource-history", "run-scoped", "scope-status", "run-manifest"))
     parser.add_argument("database", type=Path, help="local SQLite history file")
     parser.add_argument("--port", type=int, default=8766, help="loopback dashboard port")
     parser.add_argument("--cycles", type=int, default=None,
@@ -178,7 +189,13 @@ def main() -> None:
     parser.add_argument("--resource-fixture", action="store_true", help="record fixed synthetic resource data (run/demo only)")
     parser.add_argument("--project", help="fixed synthetic project ID (scope-status only)")
     parser.add_argument("--environment", help="fixed synthetic environment ID (scope-status only)")
+    parser.add_argument("--manifest", type=Path, help="bounded synthetic registration file (run-manifest only)")
     args = parser.parse_args()
+    if args.command == "run-manifest":
+        if args.manifest is None or args.compare:
+            parser.error("run-manifest requires --manifest and forbids --compare")
+    elif args.manifest is not None:
+        parser.error("--manifest applies only to run-manifest")
     if args.command == "scope-status":
         if args.project is None or args.environment is None:
             parser.error("scope-status requires --project and --environment")
@@ -192,10 +209,10 @@ def main() -> None:
         parser.error("--process-fixture applies only to run and demo")
     if args.agent_db is not None and args.command not in ("status", "serve"):
         parser.error("--agent-db applies only to status and serve")
-    monitoring = args.command in ("run", "demo", "watch", "run-scoped")
+    monitoring = args.command in ("run", "demo", "watch", "run-scoped", "run-manifest")
     if not monitoring and (args.cycles is not None or args.interval is not None
                            or args.compare or args.scenario is not None):
-        parser.error("--cycles, --interval, --compare and --scenario apply only to run, demo, watch and run-scoped")
+        parser.error("--cycles, --interval, --compare and --scenario apply only to run, demo, watch, run-scoped and run-manifest")
     scenario = args.scenario or RECOVERY
     cycles = 1 if args.cycles is None else args.cycles
     interval = (1.0 if cycles > 1 else 0.0) if args.interval is None else args.interval
@@ -209,7 +226,8 @@ def main() -> None:
             run_observations(args.database, cycles=cycles, interval=interval,
                              compare=args.compare or args.command == "run-scoped", scenario=scenario,
                              process_fixture=args.process_fixture, job_fixture=args.job_fixture,
-                             resource_fixture=args.resource_fixture, scoped=args.command == "run-scoped")
+                             resource_fixture=args.resource_fixture, scoped=args.command == "run-scoped",
+                             manifest=load_manifest(args.manifest) if args.manifest is not None else None)
         if args.command == "deliver-local":
             print(json.dumps(deliver_local(args.database), indent=2))
         elif args.command == "scope-status":

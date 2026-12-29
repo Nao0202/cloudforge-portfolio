@@ -9,16 +9,24 @@ from .process_observation import create_process_table, read_process_rows
 from .job_observation import create_job_table, read_job_rows
 from .resource_observation import create_resource_table, read_resource_rows
 from .target_registry import create_registry, read_registry, validate_registry_targets
+from .project_manifest import normalize_manifest, target_id
 
 MAX_AGE = timedelta(seconds=30)
 PRIMARY_TARGET = "primary"
 REFERENCE_TARGET = "reference"
 
 
-def create_history(path: Path, *, targets: tuple[str, ...] = (PRIMARY_TARGET,),
+def create_history(path: Path, *, targets: tuple[str, ...] | None = None,
                    process_fixture: bool = False, job_fixture: bool = False, resource_fixture: bool = False,
-                   scoped: bool = False) -> None:
-    validate_registry_targets(targets, scoped=scoped)
+                   scoped: bool = False, manifest=None) -> None:
+    if manifest is not None:
+        if targets is not None or scoped or process_fixture or job_fixture or resource_fixture:
+            raise ValueError('manifest cannot be combined with other registration or fixtures')
+        manifest = normalize_manifest(manifest)
+        targets = tuple(target_id(row) for row in manifest['services'])
+    elif targets is None:
+        targets = (PRIMARY_TARGET,)
+    validate_registry_targets(targets, scoped=scoped, manifest=manifest)
     # An exclusive create prevents demo runs from modifying any existing DB.
     path.touch(mode=0o600, exist_ok=False)
     with closing(sqlite3.connect(path)) as db, db:
@@ -33,7 +41,7 @@ def create_history(path: Path, *, targets: tuple[str, ...] = (PRIMARY_TARGET,),
         db.execute("CREATE TABLE collector_heartbeat (id INTEGER PRIMARY KEY CHECK (id = 1), received_at TEXT NOT NULL)")
         db.execute("CREATE TABLE targets (id TEXT PRIMARY KEY NOT NULL)")
         db.executemany("INSERT INTO targets (id) VALUES (?)", [(target,) for target in targets])
-        create_registry(db, targets, scoped=scoped)
+        create_registry(db, targets, scoped=scoped, manifest=manifest)
         db.execute(
             "CREATE TABLE observations (sequence INTEGER PRIMARY KEY, "
             "target TEXT NOT NULL REFERENCES targets(id), "
@@ -52,7 +60,7 @@ def record(path: Path, report: Report, *, target: str = PRIMARY_TARGET) -> None:
         registry = read_registry(db, registered)
         if registry is not None:
             reject_orphan_observations(db)
-            if registry.get("version") == 2 and target not in registered:
+            if registry.get("version") in (2, 3) and target not in registered:
                 raise ValueError("observation references an unregistered service")
         db.execute(
             "INSERT INTO observations (target, outcome, state, reason, observed_at, received_at) "
@@ -72,7 +80,7 @@ def record_heartbeat(path: Path, received_at: datetime) -> None:
         # Old unregistered histories can still record their collector pulse.
         # Versioned or mixed registries must pass the shared integrity gate.
         if db.execute("PRAGMA user_version").fetchone()[0] or db.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name GLOB 'registry_*'"
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND (name GLOB 'registry_*' OR name='targets')"
         ).fetchone():
             registered = [row[0] for row in db.execute("SELECT id FROM targets ORDER BY id")]
             registry = read_registry(db, registered)
@@ -106,6 +114,8 @@ def read_monitor_snapshot_from(db: sqlite3.Connection) -> tuple[list[str], list[
             "FROM observations ORDER BY sequence"
         )
     else:
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name = 'targets'").fetchone() is not None:
+            raise ValueError("legacy history contains a target registry")
         targets = [PRIMARY_TARGET]
         rows = db.execute(
             "SELECT sequence, ? AS target, outcome, state, reason, observed_at, received_at "
@@ -149,8 +159,8 @@ def read_scoped_snapshot(path: Path, project_id: str, environment_id: str) -> tu
     if type(project_id) is not str or type(environment_id) is not str:
         raise ValueError("invalid synthetic scope")
     targets, rows, _, _, _, _, registry = read_full_snapshot(path)
-    if registry is None or registry.get("version") != 2:
-        raise ValueError("scoped status requires a version 2 registry")
+    if registry is None or registry.get("version") not in (2, 3):
+        raise ValueError("scoped status requires a version 2 or 3 registry")
     scopes = [
         scope for scope in registry["scopes"]
         if (scope["project_id"], scope["environment_id"]) == (project_id, environment_id)
@@ -160,7 +170,7 @@ def read_scoped_snapshot(path: Path, project_id: str, environment_id: str) -> tu
     allowed = {scope["target"] for scope in scopes}
     return ([target for target in targets if target in allowed],
             [row for row in rows if row["target"] in allowed],
-            {"version": 2, "scopes": scopes})
+            {"version": registry["version"], "scopes": scopes})
 
 
 def read_snapshot(path: Path) -> tuple[list[str], list[dict]]:

@@ -190,6 +190,7 @@ def main() -> None:
     parser.add_argument("--resource-fixture", action="store_true", help="record fixed synthetic resource data (run/demo only)")
     parser.add_argument("--project", help="fixed synthetic project ID (scope-status and serve-scope only)")
     parser.add_argument("--environment", help="fixed synthetic environment ID (scope-status and serve-scope only)")
+    parser.add_argument("--budget-root", type=Path, help="read-only synthetic budget registry (scope-status and serve-scope only)")
     parser.add_argument("--manifest", type=Path, help="bounded synthetic registration file (run-manifest only)")
     args = parser.parse_args()
     if args.command == "run-manifest":
@@ -202,6 +203,8 @@ def main() -> None:
             parser.error("scope-status and serve-scope require --project and --environment")
     elif args.project is not None or args.environment is not None:
         parser.error("--project and --environment apply only to scope-status and serve-scope")
+    if args.budget_root is not None and args.command not in ("scope-status", "serve-scope"):
+        parser.error("--budget-root applies only to scope-status and serve-scope")
     if args.resource_fixture and args.command not in ("run", "demo"):
         parser.error("--resource-fixture applies only to run and demo")
     if args.job_fixture and args.command not in ("run", "demo"):
@@ -232,10 +235,11 @@ def main() -> None:
         if args.command == "deliver-local":
             print(json.dumps(deliver_local(args.database), indent=2))
         elif args.command == "scope-status":
-            print(json.dumps(scoped_status_payload(args.database, args.project, args.environment), indent=2))
+            print(json.dumps(scoped_status_payload(args.database, args.project, args.environment,
+                                                  budget_root=args.budget_root), indent=2))
         elif args.command == "serve-scope":
             with open_scoped_dashboard(args.database, args.port, project_id=args.project,
-                                       environment_id=args.environment) as server:
+                                       environment_id=args.environment, budget_root=args.budget_root) as server:
                 show_dashboard(server)
         elif args.command == "status":
             targets, rows, heartbeat, process_rows, job_rows, resource_rows, registry = read_full_snapshot(args.database)

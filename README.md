@@ -270,3 +270,23 @@ JSONの版・必須キー・文字種・重複・件数（1〜8）・入力サ�
 これは固定ループバックを構成で割り当てる合成オンボードです。複数サービスが同じ fixture を共有する場合、
 独立した実ホストの動作を証明したことにはなりません。DB とダイジェストを同時に改変できる特権所有者からの
 真正性保護、マルチテナント認可、実端末接続、AI 利用量・予算の事業別配分、統合 UI は対象外です。
+
+
+### 事業別 Web UI（ローカル合成・読み取り専用）
+
+```bash
+state="$(mktemp -d)"
+python3 -B -m apps.api.synthetic_monitor run-manifest "$state/history.sqlite3" --manifest examples/project-manifest-three.json
+python3 -B -m apps.api.synthetic_monitor serve-scope "$state/history.sqlite3" --project project-a --environment dev --port 0
+```
+
+起動時に表示される正確な `http://127.0.0.1:<port>/` を開くと、選択した事業・環境の現在状態・未回復障害・履歴・通知イベントを確認できます。
+履歴・イベントは詳細を展開して確認でき、`/status.json` は同じ所属の `scope-status` と共通の読み取り結果です。
+観測が古い場合は UNKNOWN と表示します。別の所属へ切り替える場合は Ctrl-C で停止し、別の project/environment を指定して起動します。
+URL のパラメータによる所属変更や、異なる Host（localhost も含む）は拒否します。
+v2/v3 の登録済み所属のみ対応し、DB の整合性エラー時は詳細を返さず 503 とします。
+通常の所有者向け全体表示は別 CLI のまま維持します。
+
+固定ループバックの単一所有者向けデモです。本番マルチテナント認可、DB 所有者による改ざんへの真正性保護、実サービス接続は提供しません。
+履歴の連番には他所属の記録による欠番があり得ます。共通 collector・Agent・AI 利用量・予算等は事業別集計に含めません。
+実 HTTP と CLI の整合性を確認していますが、実ブラウザによる視覚確認は未実施です。

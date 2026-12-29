@@ -12,9 +12,10 @@ from threading import Event, Thread
 from .observation import Outcome, Report
 from .observation_dashboard import open_dashboard, serve_dashboard, show_dashboard
 from .observation_history import (
-    PRIMARY_TARGET, REFERENCE_TARGET, create_history, incident_events, incident_windows, read_history, read_full_snapshot, read_scoped_snapshot, record, record_heartbeat,
+    PRIMARY_TARGET, REFERENCE_TARGET, create_history, incident_events, incident_windows, read_history, read_full_snapshot, record, record_heartbeat,
 )
 from .observation_status import current_status
+from .scoped_dashboard import open_scoped_dashboard, scoped_status_payload
 from .process_fixture import run_process_fixture
 from .job_observation import run_job_fixture
 from .resource_observation import run_resource_fixture
@@ -172,7 +173,7 @@ def watch_observations(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("run", "history", "demo", "serve", "watch", "events", "incidents", "status", "deliver-local", "process-history", "job-history", "resource-history", "run-scoped", "scope-status", "run-manifest"))
+    parser.add_argument("command", choices=("run", "history", "demo", "serve", "watch", "events", "incidents", "status", "deliver-local", "process-history", "job-history", "resource-history", "run-scoped", "scope-status", "run-manifest", "serve-scope"))
     parser.add_argument("database", type=Path, help="local SQLite history file")
     parser.add_argument("--port", type=int, default=8766, help="loopback dashboard port")
     parser.add_argument("--cycles", type=int, default=None,
@@ -187,8 +188,8 @@ def main() -> None:
     parser.add_argument("--process-fixture", action="store_true", help="run fixed local child process trial (run/demo only)")
     parser.add_argument("--job-fixture", action="store_true", help="record fixed synthetic task snapshots (run/demo only)")
     parser.add_argument("--resource-fixture", action="store_true", help="record fixed synthetic resource data (run/demo only)")
-    parser.add_argument("--project", help="fixed synthetic project ID (scope-status only)")
-    parser.add_argument("--environment", help="fixed synthetic environment ID (scope-status only)")
+    parser.add_argument("--project", help="fixed synthetic project ID (scope-status and serve-scope only)")
+    parser.add_argument("--environment", help="fixed synthetic environment ID (scope-status and serve-scope only)")
     parser.add_argument("--manifest", type=Path, help="bounded synthetic registration file (run-manifest only)")
     args = parser.parse_args()
     if args.command == "run-manifest":
@@ -196,11 +197,11 @@ def main() -> None:
             parser.error("run-manifest requires --manifest and forbids --compare")
     elif args.manifest is not None:
         parser.error("--manifest applies only to run-manifest")
-    if args.command == "scope-status":
+    if args.command in ("scope-status", "serve-scope"):
         if args.project is None or args.environment is None:
-            parser.error("scope-status requires --project and --environment")
+            parser.error("scope-status and serve-scope require --project and --environment")
     elif args.project is not None or args.environment is not None:
-        parser.error("--project and --environment apply only to scope-status")
+        parser.error("--project and --environment apply only to scope-status and serve-scope")
     if args.resource_fixture and args.command not in ("run", "demo"):
         parser.error("--resource-fixture applies only to run and demo")
     if args.job_fixture and args.command not in ("run", "demo"):
@@ -231,16 +232,11 @@ def main() -> None:
         if args.command == "deliver-local":
             print(json.dumps(deliver_local(args.database), indent=2))
         elif args.command == "scope-status":
-            targets, rows, registry = read_scoped_snapshot(args.database, args.project, args.environment)
-            now = datetime.now(timezone.utc)
-            status = current_status(rows, targets=targets, heartbeat=None, now=now)
-            events = incident_events(rows)
-            print(json.dumps({
-                "scope": {"project_id": args.project, "environment_id": args.environment},
-                "evaluated_at": status["evaluated_at"],
-                "registry": registry, "targets": status["targets"], "history": rows,
-                "events": events, "incidents": incident_windows(events),
-            }, indent=2))
+            print(json.dumps(scoped_status_payload(args.database, args.project, args.environment), indent=2))
+        elif args.command == "serve-scope":
+            with open_scoped_dashboard(args.database, args.port, project_id=args.project,
+                                       environment_id=args.environment) as server:
+                show_dashboard(server)
         elif args.command == "status":
             targets, rows, heartbeat, process_rows, job_rows, resource_rows, registry = read_full_snapshot(args.database)
             view = current_status(rows, targets=targets, heartbeat=heartbeat, now=datetime.now(timezone.utc),

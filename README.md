@@ -304,3 +304,28 @@ v2 の `snapshot_readonly()` は読み取り専用接続で集計します。確
 実サービスの認可、実料金、実AI接続、台帳全体を意図的に改変する特権所有者への真正性保護は提供しません。
 信頼された単一所有者のローカルディレクトリの通常運用・事故対策を想定しており、元台帳を複製した新しいファイルの再開時検知は外部レジストリの照合が必要です。
 既存のリハーサル・プロファイル切り戻しは v1 のままです。
+
+
+### 事業別の合成AI予算登録と読み取り専用表示（CLI）
+
+```bash
+state="$(mktemp -d)"
+python3 -B -m apps.api.synthetic_monitor run-manifest "$state/monitor.sqlite" --manifest examples/project-manifest-three.json
+python3 -B -m apps.api.scope_budget_registry init "$state/monitor.sqlite" "$state/budget-root"   --allocation project-a:dev:64 --allocation project-b:dev:32
+python3 -B -m apps.api.scope_budget_registry status "$state/monitor.sqlite" "$state/budget-root" --project project-a --environment dev
+python3 -B -m apps.api.scope_budget_registry status "$state/monitor.sqlite" "$state/budget-root" --project project-c --environment staging
+```
+
+明示的割当で v2/v3 合成監視登録の事業・環境ごとに新規の予算台帳を作成します。
+同じ事業・環境に複数サービスがあっても台帳は一つです。
+監視登録の指紋とファイルID、所属、台帳ID、上限を照合し、コピーや欠損、重複登録、置換、未完成状態を検知した場合は安全側に停止します。
+既存rootや既存台帳を再利用・自動修復・上書きしません。観測履歴の正常な追記は登録の指紋を変更しません。
+
+`status` は指定所属について割当済み `assigned`、未割当 `unassigned`、不明 `unknown` を区別します。
+割当済みだけ架空クレジット5項目（上限・確定・保留・不確実・利用可能）を返し、他の所属の値や内部台帳ID、ファイルパスは返しません。
+未割当は正常終了、不明は終了コード1、不正なCLI引数は2です。別所属の登録が不整合な場合も全体を安全側に停止します。
+初期化中断で残ったrootを再利用しないでください。新しい明示rootを別に作成する必要があります。
+
+信頼できる単一ローカル所有者の合成運用に限定します。複数root横断の予算管理、古いバックアップへの巻き戻しや所有者による完全改変耐性、実サービス認可・実課金、managed profile 実行や Web UI への予算表示は対象外です。
+
+既存の予算rootを削除して初期化し直さないでください。全体を消去して再作成する操作は外部の信頼基準なしでは検出できません。複数台帳にまたがる同時刻の原子的な集計ではなく、他の処理が更新していない状態で直列に参照してください。

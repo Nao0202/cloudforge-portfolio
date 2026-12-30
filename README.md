@@ -430,3 +430,34 @@ python3 -B -m apps.api.scoped_recovery_preflight verify-backup --backup-root "$w
 いずれの診断結果も `resume_allowed: false`。原本の欠損後もコピーのバイト一致は調べられますが、台帳の移行・復元・再登録・実行再開はしません。古いpinと古いコピーが一致しても最新性・真正性を保証しません。独立pinの安全な外部保管は運用者の責任です。複数ファイルの原子的スナップショット、並行操作、悪意ある特権所有者、物理障害からの復旧、実クラウド・実料金は検証していません。診断時はファイル内容・mtime・inodeとディレクトリ構成を変更しません（atimeは対象外）。
 
 試験: `python3 -B -m unittest discover -s tests -p test_scoped_recovery_preflight_independent.py -v`。
+
+### 新規合成事業の設定計画（dry-run）
+
+新しい隔離検証環境を作る前に、監視マニフェスト・明示的な予算割当・選択プロファイルを1つのJSONで検証できます。選択した事業の予算上限は割当から導出し、プロファイルに重複記入しません。
+
+```bash
+python3 -B -m apps.api.scoped_onboarding_plan --config plan.json
+```
+
+入力例（架空の事業とモデルのみ）:
+
+```json
+{
+  "version": 1,
+  "manifest": {
+    "version": 1,
+    "services": [
+      {"project_id":"project-a","environment_id":"dev","local_service_id":"api","fixture":"primary"},
+      {"project_id":"project-b","environment_id":"dev","local_service_id":"api","fixture":"reference"}
+    ]
+  },
+  "allocations": [
+    {"project_id":"project-a","environment_id":"dev","cap":32}
+  ],
+  "selection":{"project_id":"project-a","environment_id":"dev","scenario":"success","requests":["fast"]}
+}
+```
+
+成功時（終了コード0・`state: validated`）は正規化された `manifest` と `allocations`、選択した `selection.profile`、マニフェスト・プロファイルのSHA-256を標準出力に返します。選択は割当済みscopeのみ、未割当scopeは予算ゼロとみなしません。同じscopeの複数サービスにも割当は1件だけです。計画の不整合・不正なJSON・リンク・32KiB超の入力は終了コード1・`state: blocked`、引数誤りは終了コード2です。いずれの結果も `apply_allowed: false` です。
+
+このコマンドは既存のDB・台帳・設定選択を読み書きせず、接続・初期化・実行も行いません。成功は構成の静的な整合だけを示し、実際の構築・適用の安全性や承認を証明しません。出力を参考に、新規の隔離作業ディレクトリで既存の run-manifest、予算登録、設定初期化をそれぞれ明示実行してください。既存rootへの事業追加、上限変更、復元、移行は未対応です。単一の信頼できるローカル所有者による合成デモで、実クラウド・実料金・並行操作・特権所有者の改竄は対象外です。

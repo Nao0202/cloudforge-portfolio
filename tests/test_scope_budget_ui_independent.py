@@ -154,10 +154,18 @@ class BudgetUIAcceptance(unittest.TestCase):
             self.assertNotIn(marker.encode(),page)
         return data
 
-    def test_legacy_exact_html_and_cli_opt_in(self):
+    def test_legacy_semantic_html_and_cli_opt_in(self):
         payload={'scope':{'project_id':'alpha','environment_id':'dev'},'evaluated_at':'2026-01-01T00:00:00+00:00','registry':{},'targets':[],'history':[],'events':[],'incidents':[]}
-        self.assertEqual(sha256(scoped_dashboard_html(payload).encode()).hexdigest(),
-                         'c19efa7a3e73c06316b52f7d603b442993ae0ec0480ad533afedebed5cec58c7')
+        # P6 intentionally updates the HTML presentation. The legacy no-budget
+        # contract, fixed scope and existing JSON/CLI parity must not change.
+        page=scoped_dashboard_html(payload)
+        parser=CreditHTML(); parser.feed(page)
+        self.assertEqual(parser.credits,{})
+        self.assertNotIn('data-budget-state=',page)
+        self.assertNotIn('合成AI予算',page)
+        for label in ('alpha','dev','現在','判定','異常'):
+            self.assertIn(label,page)
+        self.assertNotIn('<script',page.lower())
         self.initialize()
         before=self.evidence()
         with self.server(legacy=True) as port: self.check_view(port,legacy=True)

@@ -155,7 +155,15 @@ test ! -e "$work/absent-budget"
 python3 -B -m apps.api.synthetic_monitor serve-scope "$work/monitor.sqlite" --project project-a --environment dev --budget-root "$work/budget" --port 0 || test "$?" -eq 130
 ```
 
-起動時に表示される正確な `http://127.0.0.1:<port>/` を同じ端末のブラウザで開きます。画面にA/dev、現在の判定、架空予算カード、応答未確認の異常、展開できる履歴があります。同じURLの末尾に `status.json` を付けるとJSONを確認できます。予算、所属、履歴は対応するCLIと共通です。時刻や観測の鮮度は閲覧時点で変わり得ます。
+起動時に表示される正確な `http://127.0.0.1:<port>/` を同じ端末のブラウザで開きます。事業A/dev、合成・読み取り専用の表示、評価時刻（UTC）を最初に確認します。
+
+- **運用サマリー：** 現在の観測対象数とOK/DEGRADED/UNKNOWNの内訳、利用可能な架空予算と上限、応答未確認件数を確認。
+- **詳細カード：** 対象ごとの現在判定、理由と最終観測、予算5項目を確認。上限0・未割当・読み取り不明は区別し、未割当や不明を0と見なしません。
+- **障害と履歴：** 応答未確認の異常を一覧で確認し、全記録・個別イベント・観測履歴は必要に応じて展開します。応答未確認は現在停止中と断定する表示ではありません。
+
+狭い画面ではカードを1列にし、幅が必要な表は表の中だけ横にスクロールできる構成です。実ブラウザでの表示・操作確認はCLI/HTTP試験とは別です。
+
+同じURLの末尾に `status.json` を付けるとJSONを確認できます。予算、所属、履歴は対応するCLIと共通です。時刻や観測の鮮度は閲覧時点で変わり得ます。
 
 Ctrl+Cで停止してから、別の所属を明示するとB/Cに切り替えられます。URLから所属を切り替えることはできません。
 
@@ -165,6 +173,14 @@ python3 -B -m apps.api.synthetic_monitor serve-scope "$work/monitor.sqlite" --pr
 ```
 
 それぞれのサーバーをCtrl+Cで停止し、最後に `exit` でデモ用Bashを終了します。成果物を残す場合は表示された一時領域でのみ保管してください。再演するときは手順1から別の新規領域を作ります。台帳・設定を消して同じ領域を使い回しません。
+
+### UI設計の参考
+
+見たい状況を先に要約し、必要な詳細だけ展開する考え方を、以下の公式文書から参考にしました。CloudForgeの画面は独自のHTML/CSSで、各サービスの実際の画面・資産を取り込んだものではありません。
+
+- [Grafana: ダッシュボードの構成](https://grafana.com/docs/learning-hub/build-a-dashboard/03-how-a-dashboard-is-built-and-shared/06-dashboard-reference/)
+- [Azure Monitor: タイルによる可視化](https://learn.microsoft.com/en-us/azure/azure-monitor/visualize/workbooks-tile-visualizations)
+- [Statuspage: コンポーネントによる状態表示](https://support.atlassian.com/statuspage/docs/show-service-status-with-components/)
 
 ## 面接で説明するポイント
 
